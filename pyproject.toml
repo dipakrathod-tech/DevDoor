@@ -7,7 +7,17 @@ authors = [
     { name = "Dipak Rathod", email = "dipakrathod.tech@gmail.com" }
 ]
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "aiohttp>=3.14.5",
+    "aiosqlite>=0.22.1",
+    "cryptography>=50.0.2",
+    "psutil>=7.2.2",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
+    "rich>=15.0.0",
+    "textual>=8.2.8",
+    "typer>=0.29.3",
+]
 
 [project.scripts]
 devdoor = "devdoor:main"
@@ -40,7 +50,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [tool.pyright]
 pythonVersion = "3.15"
 typeCheckingMode = "strict"
-include = ["src", "tests"]
+include = ["src", "tests", "scripts"]
 exclude = ["reference_data", ".venv"]
 
 [tool.pytest.ini_options]
