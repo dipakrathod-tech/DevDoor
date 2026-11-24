@@ -1,0 +1,71 @@
+[project]
+name = "devdoor"
+version = "0.1.0"
+description = "Open-source local HTTPS domain proxy, streaming tunnel client, and TUI inspector"
+readme = "README.md"
+authors = [
+    { name = "Dipak Rathod", email = "dipakrathod.tech@gmail.com" }
+]
+requires-python = ">=3.15"
+dependencies = []
+
+[project.scripts]
+devdoor = "devdoor:main"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.8.0",
+    "import-linter>=2.1",
+    "pip-audit>=2.7.3",
+    "pyright>=1.1.390",
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.9.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+src = ["src", "tests", "scripts"]
+extend-exclude = ["reference_data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pyright]
+pythonVersion = "3.15"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+exclude = ["reference_data", ".venv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.coverage.run]
+branch = true
+source = ["src/devdoor"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+
+[tool.importlinter]
+root_package = "devdoor"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Keep runtime package free of relay and test frameworks"
+type = "forbidden"
+source_modules = ["devdoor"]
+forbidden_modules = ["devdoor_relay", "pytest"]
+unmatched_ignore_imports_alerting = "none"
+
+# Activated in Wave 1 Task 4 as proxy-core settles:
+# - devdoor.core / devdoor.proxy.forwarder forbidden: devdoor.tunnel, devdoor.platform, devdoor.tui, devdoor.inspector, devdoor.cli

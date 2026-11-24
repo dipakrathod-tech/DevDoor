@@ -1,0 +1,39 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Agents & local planning docs
+.agents
+AGENTS.md
+docs/
+spec/
+tasks/
+skills-lock.json
+
+# Reference data
+reference_data/
+
+# Test, lint & check caches
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.import_linter_cache/
+
+# Environment, OS & editor files
+.env
+.env.*
+!.env.example
+.DS_Store
+.vscode/
+.idea/
+*.db
+*.sqlite*
