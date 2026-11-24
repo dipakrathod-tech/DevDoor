@@ -50,7 +50,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [tool.pyright]
 pythonVersion = "3.15"
 typeCheckingMode = "strict"
-include = ["src", "tests"]
+include = ["src", "tests", "scripts"]
 exclude = ["reference_data", ".venv"]
 
 [tool.pytest.ini_options]
