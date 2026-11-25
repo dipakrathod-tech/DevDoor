@@ -6,7 +6,7 @@ import json
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import cast
+from typing import Literal, cast
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_PAYLOAD = 65_536
@@ -90,6 +90,37 @@ class BinaryFrame:
     payload: bytes = b""
 
 
+@dataclass(frozen=True, slots=True)
+class StreamOpenRequest:
+    """Visitor request metadata carried in a relay-to-client STREAM_OPEN frame."""
+
+    kind: Literal["http", "ws"]
+    method: str
+    raw_path: str
+    headers: tuple[HeaderPair, ...] = ()
+    client_ip: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StreamOpenResponse:
+    """Upstream HTTP response metadata carried in a client-to-relay STREAM_OPEN frame."""
+
+    status: int
+    reason: str = ""
+    headers: tuple[HeaderPair, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WsOpenOk:
+    """Upstream WebSocket 101 acceptance metadata carried in WS_OPEN_OK."""
+
+    headers: tuple[HeaderPair, ...] = ()
+
+
+def _encode_json_bytes(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
 def _encode_json_text(payload: dict[str, object]) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
@@ -124,6 +155,20 @@ def _as_int(obj: dict[str, object], key: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise ProtocolError(f"field {key!r} must be an integer")
     return val
+
+
+def _normalize_headers(raw_headers: object) -> tuple[HeaderPair, ...]:
+    if not isinstance(raw_headers, list):
+        raise ProtocolError("headers must be a list of [name, value] pairs")
+    pairs: list[HeaderPair] = []
+    for entry in cast(list[object], raw_headers):
+        if not isinstance(entry, (list, tuple)):
+            raise ProtocolError("each header entry must be a [name, value] pair")
+        seq = cast(list[object] | tuple[object, ...], entry)
+        if len(seq) != 2 or not isinstance(seq[0], str) or not isinstance(seq[1], str):
+            raise ProtocolError("each header entry must contain two strings")
+        pairs.append((seq[0], seq[1]))
+    return tuple(pairs)
 
 
 def _validate_registration_request(req: RegistrationRequest) -> None:
@@ -278,3 +323,140 @@ def decode_frame(raw: bytes) -> BinaryFrame:
     )
     _validate_frame(frame)
     return frame
+
+
+def encode_stream_open_request(stream_id: int, request: StreamOpenRequest) -> BinaryFrame:
+    """Build a validated STREAM_OPEN frame for an incoming visitor request."""
+    payload = _encode_json_bytes(
+        {
+            "kind": request.kind,
+            "method": request.method,
+            "raw_path": request.raw_path,
+            "headers": [[k, v] for k, v in request.headers],
+            "client_ip": request.client_ip,
+        }
+    )
+    frame = BinaryFrame(stream_id=stream_id, frame_type=FrameType.STREAM_OPEN, payload=payload)
+    _validate_frame(frame)
+    return frame
+
+
+def encode_stream_open_response(stream_id: int, response: StreamOpenResponse) -> BinaryFrame:
+    """Build a validated STREAM_OPEN frame for an upstream HTTP response."""
+    payload = _encode_json_bytes(
+        {
+            "kind": "http",
+            "status": response.status,
+            "reason": response.reason,
+            "headers": [[k, v] for k, v in response.headers],
+        }
+    )
+    frame = BinaryFrame(stream_id=stream_id, frame_type=FrameType.STREAM_OPEN, payload=payload)
+    _validate_frame(frame)
+    return frame
+
+
+def decode_stream_open(frame: BinaryFrame) -> StreamOpenRequest | StreamOpenResponse:
+    """Decode a STREAM_OPEN frame into a request or response metadata object."""
+    if frame.frame_type != FrameType.STREAM_OPEN:
+        raise ProtocolError(f"expected STREAM_OPEN frame, got {frame.frame_type.name}")
+    obj = _decode_json_object(frame.payload)
+    headers = _normalize_headers(obj.get("headers", []))
+    if "status" in obj:
+        status = _as_int(obj, "status")
+        return StreamOpenResponse(
+            status=status,
+            reason=_as_str(obj, "reason"),
+            headers=headers,
+        )
+    kind = _as_str(obj, "kind")
+    if kind == "http":
+        stream_kind: Literal["http", "ws"] = "http"
+    elif kind == "ws":
+        stream_kind = "ws"
+    else:
+        raise ProtocolError(f"invalid stream kind: {kind!r}")
+    return StreamOpenRequest(
+        kind=stream_kind,
+        method=_as_str(obj, "method"),
+        raw_path=_as_str(obj, "raw_path"),
+        headers=headers,
+        client_ip=_as_str(obj, "client_ip"),
+    )
+
+
+def encode_ws_open_ok(stream_id: int, ws_ok: WsOpenOk) -> BinaryFrame:
+    """Build a WS_OPEN_OK frame confirming WebSocket upgrade."""
+    payload = _encode_json_bytes({"headers": [[k, v] for k, v in ws_ok.headers]})
+    frame = BinaryFrame(stream_id=stream_id, frame_type=FrameType.WS_OPEN_OK, payload=payload)
+    _validate_frame(frame)
+    return frame
+
+
+def decode_ws_open_ok(frame: BinaryFrame) -> WsOpenOk:
+    """Decode a WS_OPEN_OK frame."""
+    if frame.frame_type != FrameType.WS_OPEN_OK:
+        raise ProtocolError(f"expected WS_OPEN_OK frame, got {frame.frame_type.name}")
+    obj = _decode_json_object(frame.payload)
+    return WsOpenOk(headers=_normalize_headers(obj.get("headers", [])))
+
+
+def encode_rst(stream_id: int, code: str = "", message: str = "") -> BinaryFrame:
+    """Build an RST abort frame."""
+    payload = _encode_json_bytes({"code": code, "message": message}) if (code or message) else b""
+    frame = BinaryFrame(stream_id=stream_id, frame_type=FrameType.RST, payload=payload)
+    _validate_frame(frame)
+    return frame
+
+
+def decode_rst(frame: BinaryFrame) -> tuple[str, str]:
+    """Decode an RST frame into (code, message)."""
+    if frame.frame_type != FrameType.RST:
+        raise ProtocolError(f"expected RST frame, got {frame.frame_type.name}")
+    if not frame.payload:
+        return ("", "")
+    obj = _decode_json_object(frame.payload)
+    return (_as_str(obj, "code"), _as_str(obj, "message"))
+
+
+def encode_window_update(stream_id: int, credit_bytes: int) -> BinaryFrame:
+    """Build a WINDOW_UPDATE flow-control frame."""
+    if credit_bytes <= 0 or credit_bytes > _MAX_U32:
+        raise ProtocolError(f"WINDOW_UPDATE credit out of range: {credit_bytes}")
+    frame = BinaryFrame(
+        stream_id=stream_id,
+        frame_type=FrameType.WINDOW_UPDATE,
+        payload=_U32_STRUCT.pack(credit_bytes),
+    )
+    _validate_frame(frame)
+    return frame
+
+
+def decode_window_update(frame: BinaryFrame) -> int:
+    """Extract credit_bytes from a WINDOW_UPDATE frame."""
+    if frame.frame_type != FrameType.WINDOW_UPDATE:
+        raise ProtocolError(f"expected WINDOW_UPDATE frame, got {frame.frame_type.name}")
+    _validate_frame(frame)
+    (credit,) = _U32_STRUCT.unpack(frame.payload)
+    return credit
+
+
+def encode_heartbeat(nonce_ms: int, *, ack: bool = False) -> BinaryFrame:
+    """Build a HEARTBEAT or HEARTBEAT_ACK frame carrying an 8-byte nonce."""
+    if nonce_ms < 0:
+        raise ProtocolError("heartbeat nonce must be non-negative")
+    ftype = FrameType.HEARTBEAT_ACK if ack else FrameType.HEARTBEAT
+    frame = BinaryFrame(stream_id=0, frame_type=ftype, payload=_U64_STRUCT.pack(nonce_ms))
+    _validate_frame(frame)
+    return frame
+
+
+def decode_heartbeat(frame: BinaryFrame) -> int:
+    """Extract the uint64 nonce from a HEARTBEAT or HEARTBEAT_ACK frame."""
+    if frame.frame_type not in (FrameType.HEARTBEAT, FrameType.HEARTBEAT_ACK):
+        raise ProtocolError(f"expected HEARTBEAT/ACK frame, got {frame.frame_type.name}")
+    _validate_frame(frame)
+    if not frame.payload:
+        return 0
+    (nonce,) = _U64_STRUCT.unpack(frame.payload)
+    return nonce
