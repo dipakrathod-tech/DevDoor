@@ -71,6 +71,13 @@ root_package = "devdoor"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
+name = "Keep protocol stdlib-only"
+type = "forbidden"
+source_modules = ["devdoor.core.protocol"]
+forbidden_modules = ["aiohttp", "pydantic", "yaml", "cryptography", "textual", "typer", "rich", "aiosqlite", "psutil", "devdoor_relay", "pytest"]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
 name = "Keep runtime package free of relay and test frameworks"
 type = "forbidden"
 source_modules = ["devdoor"]
