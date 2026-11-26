@@ -84,5 +84,15 @@ source_modules = ["devdoor"]
 forbidden_modules = ["devdoor_relay", "pytest"]
 unmatched_ignore_imports_alerting = "none"
 
-# Activated in Wave 1 Task 4 as proxy-core settles:
-# - devdoor.core / devdoor.proxy.forwarder forbidden: devdoor.tunnel, devdoor.platform, devdoor.tui, devdoor.inspector, devdoor.cli
+[[tool.importlinter.contracts]]
+name = "Keep proxy-core independent of higher layers"
+type = "forbidden"
+source_modules = ["devdoor.core", "devdoor.proxy.forwarder"]
+forbidden_modules = [
+    "devdoor.tunnel",
+    "devdoor.platform",
+    "devdoor.tui",
+    "devdoor.inspector",
+    "devdoor.cli",
+]
+unmatched_ignore_imports_alerting = "none"
