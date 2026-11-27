@@ -1,0 +1,75 @@
+"""Root Typer CLI application for DevDoor."""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import subprocess
+from collections.abc import Callable
+
+import typer
+
+from devdoor import __version__
+from devdoor.cli.auth import config_app, login_command, logout_command
+from devdoor.cli.domains import domain_app, subdomain_app
+
+app = typer.Typer(
+    name="devdoor",
+    help="Open-source local HTTPS domain proxy, streaming tunnel, and TUI inspector.",
+    no_args_is_help=True,
+)
+
+app.command("login")(login_command)
+app.command("logout")(logout_command)
+app.add_typer(config_app, name="config")
+app.add_typer(domain_app, name="domain")
+app.add_typer(subdomain_app, name="subdomain")
+
+
+@app.command("version")
+def version_command() -> None:
+    """Print installed DevDoor version and Python runtime."""
+    typer.echo(f"devdoor {__version__} (Python {platform.python_version()})")
+
+
+def detect_upgrade_command(
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> list[str] | None:
+    """Select the available user package manager command for upgrading DevDoor."""
+    if which_fn("uv") is not None:
+        return ["uv", "tool", "upgrade", "devdoor"]
+    if which_fn("pipx") is not None:
+        return ["pipx", "upgrade", "devdoor"]
+    if which_fn("pip") is not None:
+        return ["pip", "install", "-U", "devdoor"]
+    return None
+
+
+@app.command("upgrade")
+@app.command("update")
+def upgrade_command(
+    check_only: bool = typer.Option(
+        False,
+        "--check",
+        help="Print upgrade command without executing it.",
+    ),
+) -> None:
+    """Upgrade DevDoor to the latest published release."""
+    cmd = detect_upgrade_command()
+    if cmd is None:
+        typer.secho(
+            "No supported package manager found. Upgrade manually with: uv tool upgrade devdoor",
+            fg=typer.colors.YELLOW,
+        )
+        return
+    if check_only:
+        typer.echo(f"Run: {' '.join(cmd)}")
+        return
+    result = subprocess.run(cmd, check=False)
+    if result.returncode != 0:
+        raise typer.Exit(code=result.returncode)
+
+
+def main() -> None:
+    """Console entrypoint for the ``devdoor`` CLI."""
+    app()

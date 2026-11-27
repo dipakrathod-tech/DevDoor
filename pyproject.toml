@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-devdoor = "devdoor:main"
+devdoor = "devdoor.cli.app:main"
 
 [dependency-groups]
 dev = [
