@@ -12,6 +12,7 @@ import typer
 from devdoor import __version__
 from devdoor.cli.auth import config_app, login_command, logout_command
 from devdoor.cli.domains import domain_app, subdomain_app
+from devdoor.cli.share import share_command
 
 app = typer.Typer(
     name="devdoor",
@@ -21,6 +22,7 @@ app = typer.Typer(
 
 app.command("login")(login_command)
 app.command("logout")(logout_command)
+app.command("share")(share_command)
 app.add_typer(config_app, name="config")
 app.add_typer(domain_app, name="domain")
 app.add_typer(subdomain_app, name="subdomain")
