@@ -12,6 +12,16 @@ import typer
 from devdoor import __version__
 from devdoor.cli.auth import config_app, login_command, logout_command
 from devdoor.cli.domains import domain_app, subdomain_app
+from devdoor.cli.local import (
+    daemon_entrypoint,
+    doctor_command,
+    down_command,
+    list_command,
+    start_command,
+    stop_command,
+    uninstall_command,
+    up_command,
+)
 from devdoor.cli.share import share_command
 
 app = typer.Typer(
@@ -20,9 +30,18 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+app.command("start")(start_command)
+app.command("stop")(stop_command)
+app.command("up")(up_command)
+app.command("down")(down_command)
+app.command("list")(list_command)
+app.command("ls")(list_command)
+app.command("doctor")(doctor_command)
+app.command("uninstall")(uninstall_command)
 app.command("login")(login_command)
 app.command("logout")(logout_command)
 app.command("share")(share_command)
+app.command("_daemon", hidden=True)(daemon_entrypoint)
 app.add_typer(config_app, name="config")
 app.add_typer(domain_app, name="domain")
 app.add_typer(subdomain_app, name="subdomain")
