@@ -16,6 +16,7 @@ from devdoor.core.engine import is_process_alive, load_daemon_state
 from devdoor.core.events import CapturedExchange, format_access_log
 from devdoor.core.router import normalize_host
 from devdoor.inspector.store import InspectorStore
+from devdoor.tui.inspector_app import run_inspect_tui
 
 
 async def _follow_via_daemon_ws(
@@ -42,12 +43,14 @@ async def _follow_via_daemon_ws(
                 stop_task = asyncio.create_task(stop_event.wait())
                 waiters.add(cast(asyncio.Task[object], stop_task))
 
-            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-            for pending in waiters:
-                if not pending.done():
-                    pending.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await pending
+            try:
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for pending in waiters:
+                    if not pending.done():
+                        pending.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await pending
             if stop_task is not None and stop_task in done:
                 return
 
@@ -184,3 +187,23 @@ def logs_command(
     if follow:
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(follow_logs(domain=normalized_domain, paths=paths))
+
+
+def launch_inspect_tui(*, domain: str | None = None, limit: int = 200) -> None:
+    """Open the interactive Textual inspector UI."""
+    asyncio.run(run_inspect_tui(domain=domain, limit=limit, paths=resolve_paths()))
+
+
+def inspect_command(
+    domain: Annotated[
+        str | None,
+        typer.Option("--domain", "-d", help="Filter captured traffic to a single host."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Maximum recent exchanges to load."),
+    ] = 200,
+) -> None:
+    """Launch the interactive split-pane TUI traffic inspector."""
+    with contextlib.suppress(KeyboardInterrupt):
+        launch_inspect_tui(domain=domain, limit=limit)
