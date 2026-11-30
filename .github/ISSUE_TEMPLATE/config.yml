@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/dipakrathod-tech/DevDoor/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories
+  - name: Relay Server Issues
+    url: https://github.com/dipakrathod-tech/devdoor-relay/issues
+    about: Issues or feature requests specific to the self-hosted devdoor-relay server

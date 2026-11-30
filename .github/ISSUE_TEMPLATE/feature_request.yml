@@ -1,0 +1,36 @@
+name: Feature Request
+description: Propose a new capability, CLI option, or workflow improvement for DevDoor
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Local HTTPS domains & routing
+        - Public tunnel client (`devdoor share` / custom domains)
+        - Request inspector, replay & TUI (`devdoor inspect` / `logs`)
+        - Platform adapter (macOS / Linux / Windows)
+        - Documentation & packaging
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What friction or gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired CLI UX, config schema, or behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you explored.
