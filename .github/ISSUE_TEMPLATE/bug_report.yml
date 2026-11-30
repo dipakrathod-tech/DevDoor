@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report unexpected behavior, crashes, or platform-specific issues in DevDoor
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check existing issues first, and **do not** report security vulnerabilities here (see `SECURITY.md`).
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, flags, or `devdoor.yaml` snippet (redact any secrets/tokens).
+      placeholder: |
+        1. Run `devdoor start myapp --port 3000`
+        2. Visit `https://myapp.test`
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what actually happened?
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: macOS 15.x / Ubuntu 24.04 / Windows 11
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DevDoor & Python Version
+      description: Output of `devdoor version`
+      placeholder: devdoor 0.1.0 (Python 3.15.2)
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / Logs
+      description: Paste output from `devdoor doctor` or terminal tracebacks (redact tokens/passwords).
+      render: text
