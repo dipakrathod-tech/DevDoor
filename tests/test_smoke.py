@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 
 from typer.testing import CliRunner
 
@@ -10,7 +12,10 @@ from devdoor.cli.app import app
 
 
 def test_package_version_and_cli_entrypoint() -> None:
-    assert __version__ == "0.1.0"
+    pyproject_ver = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    assert __version__ == pyproject_ver
     runner = CliRunner()
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
