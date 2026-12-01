@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, Literal, cast
+from urllib.parse import urlsplit
 
 import aiohttp
 from textual import on, work
@@ -28,14 +30,23 @@ from textual.widgets import (
     TextArea,
 )
 
-from devdoor.core.config import DevDoorPaths, load_global_config, resolve_paths
-from devdoor.core.engine import is_process_alive, load_daemon_state
+from devdoor.core.config import (
+    DEFAULT_UPSTREAM_HOST,
+    ConfigError,
+    DevDoorPaths,
+    GlobalConfig,
+    format_host_port,
+    load_global_config,
+    resolve_paths,
+)
+from devdoor.core.engine import control_events_ws_url, is_process_alive, load_daemon_state
 from devdoor.core.events import CapturedExchange, TrafficEventBus, redact_headers
 from devdoor.core.router import Router, normalize_host
-from devdoor.inspector.curl import build_curl_command
+from devdoor.inspector.curl import build_curl_command, format_exchange_url
 from devdoor.inspector.replay import (
     ExchangeNotFoundError,
     ReplayService,
+    ReplayValidationError,
     TruncatedBodyError,
 )
 from devdoor.inspector.store import InspectorStore
@@ -73,12 +84,17 @@ def format_exchange_detail(
     *,
     side: Literal["request", "response"],
     reveal_secrets: bool,
+    https_port: int = 443,
+    upstream_host: str = DEFAULT_UPSTREAM_HOST,
 ) -> str:
     """Format request or response headers + body preview for Textual detail pane."""
     lines: list[str] = []
     if side == "request":
-        lines.append(f"{exchange.method} https://{exchange.host}{exchange.path}")
-        lines.append(f"Target: 127.0.0.1:{exchange.target_port} (source={exchange.source})")
+        lines.append(f"{exchange.method} {format_exchange_url(exchange, https_port=https_port)}")
+        lines.append(
+            f"Target: {format_host_port(upstream_host, exchange.target_port)} "
+            f"(source={exchange.source})"
+        )
         headers = redact_headers(exchange.req_headers, include_secrets=reveal_secrets)
         truncated = exchange.req_body_truncated
         body = exchange.req_body_preview
@@ -278,6 +294,9 @@ class InspectorApp(App[None]):
         domain_filter: str | None = None,
         limit: int = 200,
         tunnel_status: ShareTunnelStatus | None = None,
+        https_port: int = 443,
+        default_upstream_host: str = DEFAULT_UPSTREAM_HOST,
+        router: Router | None = None,
     ) -> None:
         super().__init__()
         self._store = store
@@ -287,6 +306,9 @@ class InspectorApp(App[None]):
         self._domain_filter = normalize_host(domain_filter) if domain_filter else None
         self._limit = limit
         self._tunnel_status = tunnel_status
+        self._https_port = https_port
+        self._default_upstream_host = default_upstream_host
+        self._router = router
 
         self._all_exchanges: list[CapturedExchange] = []
         self._visible_exchanges: list[CapturedExchange] = []
@@ -415,13 +437,36 @@ class InspectorApp(App[None]):
             resp_widget.update("No matching requests captured.")
             curl_widget.update("")
             return
+        upstream_host = self._default_upstream_host
+        if self._router is not None:
+            match = self._router.match(selected.host, selected.path)
+            if match is not None:
+                upstream_host = match.upstream_host
         req_widget.update(
-            format_exchange_detail(selected, side="request", reveal_secrets=self._reveal_secrets)
+            format_exchange_detail(
+                selected,
+                side="request",
+                reveal_secrets=self._reveal_secrets,
+                https_port=self._https_port,
+                upstream_host=upstream_host,
+            )
         )
         resp_widget.update(
-            format_exchange_detail(selected, side="response", reveal_secrets=self._reveal_secrets)
+            format_exchange_detail(
+                selected,
+                side="response",
+                reveal_secrets=self._reveal_secrets,
+                https_port=self._https_port,
+                upstream_host=upstream_host,
+            )
         )
-        curl_widget.update(build_curl_command(selected, reveal_secrets=self._reveal_secrets))
+        curl_widget.update(
+            build_curl_command(
+                selected,
+                https_port=self._https_port,
+                reveal_secrets=self._reveal_secrets,
+            )
+        )
 
     def _ingest_live_exchange(self, exchange: CapturedExchange) -> None:
         self._all_exchanges = [
@@ -449,7 +494,7 @@ class InspectorApp(App[None]):
         state = load_daemon_state(self._paths)
         if state is None or not is_process_alive(state.pid):
             return
-        ws_url = state.control_url.replace("http://", "ws://") + "/_control/events"
+        ws_url = control_events_ws_url(state.control_url)
         with contextlib.suppress(
             aiohttp.ClientError, TimeoutError, OSError, asyncio.CancelledError
         ):
@@ -495,7 +540,11 @@ class InspectorApp(App[None]):
         if selected is None:
             self.notify("No exchange selected.", severity="warning")
             return
-        cmd = build_curl_command(selected, reveal_secrets=self._reveal_secrets)
+        cmd = build_curl_command(
+            selected,
+            https_port=self._https_port,
+            reveal_secrets=self._reveal_secrets,
+        )
         self.copy_to_clipboard(cmd)
         self.notify("Copied cURL command.")
 
@@ -552,7 +601,7 @@ class InspectorApp(App[None]):
                     headers_override=headers_override,
                     body_override=body_override,
                 )
-            except TruncatedBodyError as exc:
+            except (TruncatedBodyError, ReplayValidationError) as exc:
                 self.notify(str(exc), severity="warning")
                 return
             except (ExchangeNotFoundError, aiohttp.ClientError, TimeoutError, OSError) as exc:
@@ -571,7 +620,10 @@ class InspectorApp(App[None]):
         if headers_override is not None:
             payload["headers"] = [[k, v] for k, v in headers_override]
         if body_override is not None:
-            payload["body"] = body_override.decode("utf-8", errors="replace")
+            try:
+                payload["body"] = body_override.decode("utf-8")
+            except UnicodeDecodeError:
+                payload["body_b64"] = base64.b64encode(body_override).decode("ascii")
 
         try:
             async with (
@@ -600,6 +652,28 @@ class InspectorApp(App[None]):
             self.notify(f"Replay error: {exc}", severity="error")
 
 
+def _resolve_blocked_ports(
+    paths: DevDoorPaths, *, config: GlobalConfig | None = None
+) -> tuple[int, ...]:
+    ports: list[int] = []
+    cfg = config
+    if cfg is None:
+        try:
+            cfg = load_global_config(paths)
+        except ConfigError:
+            cfg = GlobalConfig()
+    ports.extend((cfg.http_port, cfg.https_port))
+    state = load_daemon_state(paths)
+    if state is not None and is_process_alive(state.pid):
+        try:
+            parsed_port = urlsplit(state.control_url).port
+        except ValueError:
+            parsed_port = None
+        if parsed_port is not None:
+            ports.append(parsed_port)
+    return tuple(ports)
+
+
 async def run_inspect_tui(
     *,
     domain: str | None = None,
@@ -608,11 +682,27 @@ async def run_inspect_tui(
 ) -> None:
     """Launch standalone ``devdoor inspect`` TUI backed by WAL SQLite and loopback daemon."""
     resolved = paths or resolve_paths()
+    cfg = load_global_config(resolved)
+    extra_tlds = (cfg.default_tld,) if cfg.default_tld else ()
     bus = TrafficEventBus()
-    forwarder = Forwarder(bus)
-    router = Router.from_global(load_global_config(resolved))
-    async with InspectorStore(paths=resolved) as store:
-        replay = ReplayService(store=store, forwarder=forwarder, event_bus=bus, router=router)
+    forwarder = Forwarder(
+        bus,
+        record_secrets=cfg.record_secrets,
+        connect_timeout=cfg.connect_timeout_seconds,
+        cors_allowed_origins=tuple(cfg.cors_allowed_origins),
+        extra_local_tlds=extra_tlds,
+    )
+    router = Router.from_global(cfg)
+    blocked_ports = _resolve_blocked_ports(resolved, config=cfg)
+    async with InspectorStore(paths=resolved, max_exchanges=cfg.inspector_max_exchanges) as store:
+        replay = ReplayService(
+            store=store,
+            forwarder=forwarder,
+            event_bus=bus,
+            router=router,
+            blocked_ports=blocked_ports,
+            record_secrets=cfg.record_secrets,
+        )
         tui = InspectorApp(
             store=store,
             event_bus=None,
@@ -620,6 +710,9 @@ async def run_inspect_tui(
             paths=resolved,
             domain_filter=domain,
             limit=limit,
+            https_port=cfg.https_port,
+            default_upstream_host=cfg.upstream_host,
+            router=router,
         )
         try:
             await tui.run_async()
@@ -639,15 +732,26 @@ async def run_share_tui(
 ) -> None:
     """Run ``InspectorApp`` live alongside ``devdoor share --tui``."""
     resolved = paths or resolve_paths()
+    cfg = load_global_config(resolved)
+    extra_tlds = (cfg.default_tld,) if cfg.default_tld else ()
     owned_forwarder = forwarder is None
-    active_forwarder = forwarder or Forwarder(event_bus)
-    async with InspectorStore(paths=resolved) as store:
+    active_forwarder = forwarder or Forwarder(
+        event_bus,
+        record_secrets=cfg.record_secrets,
+        connect_timeout=cfg.connect_timeout_seconds,
+        cors_allowed_origins=tuple(cfg.cors_allowed_origins),
+        extra_local_tlds=extra_tlds,
+    )
+    blocked_ports = _resolve_blocked_ports(resolved, config=cfg)
+    async with InspectorStore(paths=resolved, max_exchanges=cfg.inspector_max_exchanges) as store:
         stop_writer = store.start_bus_writer(event_bus)
         replay = ReplayService(
             store=store,
             forwarder=active_forwarder,
             event_bus=event_bus,
             router=router,
+            blocked_ports=blocked_ports,
+            record_secrets=active_forwarder.record_secrets,
         )
         tui = InspectorApp(
             store=store,
@@ -655,6 +759,9 @@ async def run_share_tui(
             replay_service=replay,
             paths=resolved,
             tunnel_status=tunnel_status or ShareTunnelStatus(),
+            https_port=cfg.https_port,
+            default_upstream_host=cfg.upstream_host,
+            router=router,
         )
         if on_app_ready is not None:
             on_app_ready(tui)

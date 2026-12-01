@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 from typing import Literal
 
+from devdoor.core.config import format_host_port, safe_urlsplit
 from devdoor.core.events import CapturedExchange, redact_headers
 
 ShellKind = Literal["posix", "powershell"]
@@ -26,10 +27,37 @@ def _quote_arg(value: str, *, shell: ShellKind) -> str:
     return shlex.quote(value)
 
 
+def format_exchange_url(
+    exchange: CapturedExchange,
+    *,
+    scheme: str = "https",
+    https_port: int = 443,
+) -> str:
+    """Format the request URL for ``exchange``, retaining non-443 ``.localhost`` ports."""
+    path = exchange.path if exchange.path.startswith("/") else f"/{exchange.path}"
+    parsed = safe_urlsplit(f"//{exchange.host}")
+    hostname = (parsed.hostname if parsed is not None else "") or exchange.host
+    if parsed is not None and parsed.port is not None:
+        authority = format_host_port(hostname, parsed.port)
+    elif (
+        scheme.lower() == "https"
+        and exchange.source == "local"
+        and https_port != 443
+        and hostname.rstrip(".").lower().endswith(".localhost")
+    ):
+        authority = format_host_port(hostname, https_port)
+    elif ":" in hostname and not hostname.startswith("["):
+        authority = f"[{hostname}]"
+    else:
+        authority = hostname
+    return f"{scheme}://{authority}{path}"
+
+
 def build_curl_command(
     exchange: CapturedExchange,
     *,
     scheme: str = "https",
+    https_port: int = 443,
     reveal_secrets: bool = False,
     shell: ShellKind = "posix",
 ) -> str:
@@ -41,8 +69,7 @@ def build_curl_command(
     if method != "GET":
         parts.extend(["-X", _quote_arg(method, shell=shell)])
 
-    path = exchange.path if exchange.path.startswith("/") else f"/{exchange.path}"
-    url = f"{scheme}://{exchange.host}{path}"
+    url = format_exchange_url(exchange, scheme=scheme, https_port=https_port)
     parts.append(_quote_arg(url, shell=shell))
 
     headers = redact_headers(exchange.req_headers, include_secrets=reveal_secrets)

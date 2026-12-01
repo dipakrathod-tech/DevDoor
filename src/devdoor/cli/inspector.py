@@ -11,8 +11,14 @@ from typing import Annotated, cast
 import aiohttp
 import typer
 
-from devdoor.core.config import DevDoorPaths, resolve_paths
-from devdoor.core.engine import is_process_alive, load_daemon_state
+from devdoor.core.config import (
+    DEFAULT_INSPECTOR_MAX_EXCHANGES,
+    ConfigError,
+    DevDoorPaths,
+    load_global_config,
+    resolve_paths,
+)
+from devdoor.core.engine import control_events_ws_url, is_process_alive, load_daemon_state
 from devdoor.core.events import CapturedExchange, format_access_log
 from devdoor.core.router import normalize_host
 from devdoor.inspector.store import InspectorStore
@@ -87,7 +93,7 @@ async def follow_logs(
 
     state = load_daemon_state(resolved)
     if state is not None and is_process_alive(state.pid):
-        ws_url = state.control_url.replace("http://", "ws://") + "/_control/events"
+        ws_url = control_events_ws_url(state.control_url)
         try:
             await _follow_via_daemon_ws(
                 ws_url=ws_url,
@@ -100,8 +106,12 @@ async def follow_logs(
         except aiohttp.ClientError, TimeoutError, OSError:
             pass
 
+    max_exchanges = DEFAULT_INSPECTOR_MAX_EXCHANGES
+    with contextlib.suppress(ConfigError):
+        max_exchanges = load_global_config(resolved).inspector_max_exchanges
+
     seen_ids: set[str] = set()
-    async with InspectorStore(paths=resolved) as store:
+    async with InspectorStore(paths=resolved, max_exchanges=max_exchanges) as store:
         for initial in await store.list_exchanges(limit=50, host=normalized_domain):
             seen_ids.add(initial.id)
         while stop_event is None or not stop_event.is_set():
@@ -153,13 +163,20 @@ def logs_command(
         raise typer.Exit(code=1)
 
     paths = resolve_paths()
+    try:
+        cfg = load_global_config(paths)
+    except ConfigError as exc:
+        typer.secho(f"Invalid DevDoor config: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     if flush:
         if not yes and not typer.confirm("Clear all stored DevDoor traffic logs?"):
             raise typer.Exit(code=1)
 
         async def _clear() -> int:
-            async with InspectorStore(paths=paths) as store:
+            async with InspectorStore(
+                paths=paths, max_exchanges=cfg.inspector_max_exchanges
+            ) as store:
                 return await store.clear_exchanges()
 
         deleted = asyncio.run(_clear())
@@ -169,7 +186,7 @@ def logs_command(
     normalized_domain = normalize_host(domain) if domain else None
 
     async def _fetch_recent() -> list[CapturedExchange]:
-        async with InspectorStore(paths=paths) as store:
+        async with InspectorStore(paths=paths, max_exchanges=cfg.inspector_max_exchanges) as store:
             return await store.list_exchanges(limit=limit, host=normalized_domain)
 
     rows = asyncio.run(_fetch_recent())
@@ -205,5 +222,9 @@ def inspect_command(
     ] = 200,
 ) -> None:
     """Launch the interactive split-pane TUI traffic inspector."""
-    with contextlib.suppress(KeyboardInterrupt):
-        launch_inspect_tui(domain=domain, limit=limit)
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            launch_inspect_tui(domain=domain, limit=limit)
+    except ConfigError as exc:
+        typer.secho(f"Invalid DevDoor config: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
