@@ -19,6 +19,19 @@ class PlatformAdapterError(RuntimeError):
     """Raised when an OS trust, hosts, or port-forwarding operation fails."""
 
 
+def validate_port_pair(http_port: object, https_port: object) -> None:
+    """Validate that HTTP and HTTPS ports are distinct integers inside ``1..65535``."""
+    ports: list[int] = []
+    for label, port in (("http_port", http_port), ("https_port", https_port)):
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise PlatformAdapterError(f"Invalid {label}: {port!r} (expected integer 1..65535).")
+        ports.append(port)
+    if ports[0] == ports[1]:
+        raise PlatformAdapterError(
+            f"http_port and https_port must be distinct ports (both set to {ports[0]})."
+        )
+
+
 def default_command_runner(
     cmd: Sequence[str],
     stdin_bytes: bytes | None = None,
@@ -76,11 +89,14 @@ class OSPlatformAdapter(Protocol):
 
 
 def _parse_devdoor_host_line(line: str) -> str | None:
-    if HOST_TAG not in line:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
         return None
-    before_comment = line.split("#", 1)[0].strip()
+    before_comment, sep, comment = stripped.partition("#")
+    if not sep or comment.strip().lower() != "devdoor":
+        return None
     parts = before_comment.split()
-    if len(parts) < 2:
+    if len(parts) != 2 or parts[0] not in {"127.0.0.1", "::1"}:
         return None
     return normalize_host(parts[1])
 
@@ -113,14 +129,16 @@ def render_hosts_with_added(hosts_text: str, hostname: str) -> str:
 def render_hosts_without_host(hosts_text: str, hostname: str) -> str:
     """Remove ``# devdoor`` lines matching ``hostname``, preserving all unrelated lines."""
     target = normalize_host(hostname)
+    newline = "\r\n" if "\r\n" in hosts_text else "\n"
     kept = [line for line in hosts_text.splitlines() if _parse_devdoor_host_line(line) != target]
-    return "\n".join(kept) + ("\n" if kept else "")
+    return newline.join(kept) + (newline if kept else "")
 
 
 def render_hosts_without_all_devdoor(hosts_text: str) -> str:
     """Remove all ``# devdoor``-managed entries while keeping unrelated lines untouched."""
+    newline = "\r\n" if "\r\n" in hosts_text else "\n"
     kept = [line for line in hosts_text.splitlines() if _parse_devdoor_host_line(line) is None]
-    return "\n".join(kept) + ("\n" if kept else "")
+    return newline.join(kept) + (newline if kept else "")
 
 
 def _can_write_path_directly(path: Path) -> bool:

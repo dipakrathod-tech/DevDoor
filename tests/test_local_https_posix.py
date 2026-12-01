@@ -4,6 +4,9 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
+from devdoor.core.config import resolve_paths
 from devdoor.platform.base import (
     list_managed_hosts,
     render_hosts_with_added,
@@ -253,3 +256,146 @@ def test_linux_adapter_distros_iptables_and_nft_fallback(tmp_path: Path) -> None
     assert any(
         call[0] == ("sudo", "nft", "delete", "table", "ip", "devdoor") for call in nft_runner.calls
     )
+
+
+def test_posix_port_pair_validation_and_pf_token_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from typing import cast
+
+    from devdoor.platform.base import PlatformAdapterError, validate_port_pair
+
+    with pytest.raises(PlatformAdapterError):
+        validate_port_pair(True, 8443)
+    with pytest.raises(PlatformAdapterError):
+        validate_port_pair(8080, 8080)
+    with pytest.raises(PlatformAdapterError):
+        validate_port_pair(cast(int, 8080.5), 8443)
+
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "pf-boundary"))
+    paths = resolve_paths()
+    paths.home.mkdir(parents=True, exist_ok=True)
+    (paths.home / "pf-token").write_text("devdoor-1", encoding="utf-8")
+
+    def _pfctl_s_runner(
+        cmd: Sequence[str], _stdin: bytes | None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(cmd),
+            0,
+            stdout="Token : devdoor-10\n",
+            stderr="",
+        )
+
+    darwin = DarwinAdapter(paths=paths, runner=_pfctl_s_runner)
+    assert darwin.is_port_forwarding_active() is False
+
+
+def test_hosts_strict_tagging_and_safe_adapter_undo_checks(tmp_path: Path) -> None:
+    from devdoor.platform.base import PlatformAdapterError
+
+    # Hosts parser ignores user comments, extra notes, non-loopback entries, and keeps CRLF
+    tricky_hosts = (
+        "# 127.0.0.1 commented.test # devdoor\r\n"
+        "127.0.0.1 custom.test # devdoor manual note\r\n"
+        "10.0.0.2 internal.test # devdoor\r\n"
+        "127.0.0.1 owned.test # devdoor\r\n"
+    )
+    assert list_managed_hosts(tricky_hosts) == ("owned.test",)
+    cleaned = render_hosts_without_all_devdoor(tricky_hosts)
+    assert "# 127.0.0.1 commented.test # devdoor\r\n" in cleaned
+    assert "127.0.0.1 custom.test # devdoor manual note\r\n" in cleaned
+    assert "10.0.0.2 internal.test # devdoor\r\n" in cleaned
+    assert "owned.test" not in cleaned
+
+    # Darwin skips sudo when absent, preserves comments mentioning com.devdoor, validates pf.conf,
+    # and removes Keychain cert by CN even if rootCA.pem file was already deleted
+    pf_conf = tmp_path / "pf.conf"
+    pf_conf.write_text(
+        "# Personal note referencing com.devdoor rule\n"
+        'scrub-anchor "com.apple/*"\n'
+        'rdr-anchor "com.devdoor"\n'
+        'load anchor "com.devdoor" from "/tmp/anchor"\n',
+        encoding="utf-8",
+    )
+    darwin_calls: list[tuple[str, ...]] = []
+    cert_deleted = False
+    fail_delete = False
+
+    def _darwin_runner(
+        cmd: Sequence[str], _stdin: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal cert_deleted
+        args = tuple(cmd)
+        darwin_calls.append(args)
+        if args[:2] == ("security", "find-certificate"):
+            return subprocess.CompletedProcess(args, 1 if cert_deleted else 0, "", "")
+        if args[:3] == ("sudo", "security", "delete-certificate"):
+            if fail_delete:
+                return subprocess.CompletedProcess(args, 1, "", "sudo: auth failed")
+            cert_deleted = True
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    darwin = DarwinAdapter(
+        runner=_darwin_runner,
+        hosts_path=tmp_path / "missing-hosts",
+        pf_conf_path=pf_conf,
+        pf_anchor_path=tmp_path / "missing-anchor",
+        pf_token_path=tmp_path / "missing-token",
+    )
+    assert darwin.has_port_forwarding_config() is True
+    darwin.disable_port_forwarding()
+    assert "# Personal note referencing com.devdoor rule" in pf_conf.read_text(encoding="utf-8")
+    assert 'rdr-anchor "com.devdoor"' not in pf_conf.read_text(encoding="utf-8")
+    assert ("sudo", "pfctl", "-vnf", str(pf_conf)) in darwin_calls
+    assert darwin_calls.index(("sudo", "pfctl", "-vnf", str(pf_conf))) < darwin_calls.index(
+        ("sudo", "pfctl", "-f", str(pf_conf))
+    )
+
+    # Now clean state triggers zero sudo calls on disable_port_forwarding
+    darwin_calls.clear()
+    assert darwin.has_port_forwarding_config() is False
+    darwin.disable_port_forwarding()
+    assert darwin_calls == []
+
+    # Missing rootCA.pem still deletes System.keychain entry by Common Name
+    missing_cert = tmp_path / "deleted-rootCA.pem"
+    fail_delete = True
+    with pytest.raises(PlatformAdapterError):
+        darwin.untrust_ca(str(missing_cert))
+
+    fail_delete = False
+    darwin_calls.clear()
+    darwin.untrust_ca(str(missing_cert))
+    assert any(c[:3] == ("sudo", "security", "delete-certificate") for c in darwin_calls)
+    # Second call sees cert already gone -> zero sudo
+    darwin_calls.clear()
+    darwin.untrust_ca(str(missing_cert))
+    assert all(c[0] != "sudo" for c in darwin_calls)
+
+    # Linux skips update-ca refresh when devdoor.crt is absent, and cleans both iptables + nft
+    anchor_dir = tmp_path / "ca-empty"
+    anchor_dir.mkdir()
+    both_calls: list[tuple[str, ...]] = []
+
+    def _both_runner(
+        cmd: Sequence[str], _stdin: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = tuple(cmd)
+        both_calls.append(args)
+        if "-C" in args:
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    linux_both = LinuxAdapter(
+        runner=_both_runner,
+        hosts_path=tmp_path / "missing-hosts",
+        ca_anchor_dirs=((anchor_dir, ("update-ca-certificates",), ("update-ca-certificates",)),),
+        which_fn=lambda tool: f"/usr/sbin/{tool}" if tool in {"iptables", "nft"} else None,
+    )
+    linux_both.untrust_ca(str(missing_cert))
+    assert both_calls == []
+    linux_both.disable_port_forwarding()
+    assert ("sudo", "nft", "delete", "table", "ip", "devdoor") in both_calls
