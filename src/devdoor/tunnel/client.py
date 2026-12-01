@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from devdoor.core.protocol import (
     CLOSE_PROTOCOL_ERROR,
     CLOSE_TTL_EXPIRED,
     CLOSE_TUNNEL_DROPPED,
+    HEADER_SIZE,
+    MAX_CONTROL_PAYLOAD,
     FrameType,
     ProtocolError,
     RegistrationRequest,
@@ -74,6 +77,14 @@ class TunnelConfig:
     watchdog_timeout: float = 45.0
     backoff_base: float = 1.0
     backoff_max: float = 30.0
+    backoff_jitter: float = 0.2
+    allow_insecure: bool = False
+    record_secrets: bool = False
+    cors_allowed_origins: tuple[str, ...] = ()
+    cors_allow_credentials: bool | None = None
+
+
+MAX_TUNNEL_WS_MSG_BYTES = HEADER_SIZE + MAX_CONTROL_PAYLOAD
 
 
 def compute_backoff_delay(
@@ -81,10 +92,17 @@ def compute_backoff_delay(
     *,
     base: float = 1.0,
     max_delay: float = 30.0,
+    jitter_ratio: float = 0.0,
 ) -> float:
     """Compute exponential backoff delay capped at ``max_delay`` seconds."""
-    exponent = max(0, attempt)
-    return float(min(max_delay, base * (2**exponent)))
+    safe_base = max(0.0, base)
+    safe_max = max(0.0, max_delay)
+    exponent = min(60, max(0, attempt))
+    delay = float(min(safe_max, safe_base * (2**exponent)))
+    clamped = max(0.0, min(1.0, jitter_ratio))
+    if clamped <= 0.0 or delay <= 0.0:
+        return delay
+    return delay * (1.0 - clamped * (secrets.randbelow(10_001) / 10_000.0))
 
 
 ConnectedHook = Callable[[RegistrationResponse], Awaitable[None] | None]
@@ -133,7 +151,10 @@ class TunnelClient:
 
     async def run(self) -> None:
         """Connect, register, multiplex streams, and reconnect until stopped or terminated."""
-        ws_url = relay_ws_url(self._config.relay_url)
+        ws_url = relay_ws_url(
+            self._config.relay_url,
+            allow_insecure=self._config.allow_insecure,
+        )
         timeout = aiohttp.ClientTimeout(total=None, connect=10.0, sock_connect=10.0, sock_read=None)
         attempt = 0
 
@@ -146,6 +167,7 @@ class TunnelClient:
                         headers={"Authorization": f"Bearer {self._config.token}"},
                         autoping=True,
                         autoclose=False,
+                        max_msg_size=MAX_TUNNEL_WS_MSG_BYTES + 1,
                     ) as ws:
                         reg = RegistrationRequest(
                             token=self._config.token,
@@ -166,6 +188,13 @@ class TunnelClient:
                             if close_code in TERMINAL_CLOSE_CODES:
                                 raise TunnelTerminatedError(close_code)
                             disconnect_reason = f"closed ({close_code})"
+                        elif first_msg.type == aiohttp.WSMsgType.ERROR:
+                            exc = (
+                                first_msg.data
+                                if isinstance(first_msg.data, BaseException)
+                                else ws.exception()
+                            )
+                            disconnect_reason = str(exc) if exc else "WebSocket handshake error"
                         elif first_msg.type != aiohttp.WSMsgType.TEXT:
                             raise ProtocolError("Expected TEXT RegistrationResponse from relay")
                         else:
@@ -182,7 +211,9 @@ class TunnelClient:
                                 await _invoke_hook(self._on_connected(resp))
 
                             public_host = urlsplit(resp.url).netloc or self._config.domain or ""
-                            await self._serve_session(ws, public_host=public_host)
+                            disconnect_reason = await self._serve_session(
+                                ws, public_host=public_host
+                            )
                 except TunnelRejectionError, TunnelTerminatedError, ProtocolError:
                     raise
                 except (aiohttp.ClientError, TimeoutError, OSError) as exc:
@@ -195,6 +226,7 @@ class TunnelClient:
                     attempt,
                     base=self._config.backoff_base,
                     max_delay=self._config.backoff_max,
+                    jitter_ratio=self._config.backoff_jitter,
                 )
                 attempt += 1
                 if self._on_reconnecting is not None:
@@ -207,25 +239,38 @@ class TunnelClient:
         ws: aiohttp.ClientWebSocketResponse,
         *,
         public_host: str,
-    ) -> None:
+    ) -> str:
         target_domain = self._config.target_domain or (
             self._router.domains[0] if len(self._router.domains) == 1 else None
         )
+        send_lock = asyncio.Lock()
+
+        async def _send_locked(raw: bytes) -> None:
+            async with send_lock:
+                await ws.send_bytes(raw)
+
+        relay_scheme = urlsplit(self._config.relay_url).scheme.lower()
+        upstream_proto = "http" if relay_scheme in {"http", "ws"} else "https"
         mux = StreamMux(
-            send_bytes=ws.send_bytes,
+            send_bytes=_send_locked,
             router=self._router,
             forwarder=self._forwarder,
             event_bus=self._event_bus,
             public_domain=public_host,
             target_domain=target_domain,
             preserve_host=self._config.preserve_host,
+            upstream_proto=upstream_proto,
+            record_secrets=self._config.record_secrets,
+            cors_allowed_origins=self._config.cors_allowed_origins,
+            cors_allow_credentials=self._config.cors_allow_credentials,
         )
         session_done = asyncio.Event()
         last_seen = time.monotonic()
         terminal_error: TunnelTerminatedError | None = None
+        disconnect_reason = "connection dropped"
 
         async def _reader() -> None:
-            nonlocal last_seen, terminal_error
+            nonlocal disconnect_reason, last_seen, terminal_error
             try:
                 while not session_done.is_set() and not self._stop_event.is_set():
                     msg = await ws.receive()
@@ -234,11 +279,13 @@ class TunnelClient:
                         frame = decode_frame(bytes(msg.data))
                         if frame.frame_type == FrameType.HEARTBEAT:
                             nonce = decode_heartbeat(frame)
-                            await ws.send_bytes(encode_frame(encode_heartbeat(nonce, ack=True)))
+                            await _send_locked(encode_frame(encode_heartbeat(nonce, ack=True)))
                         elif frame.frame_type == FrameType.HEARTBEAT_ACK:
                             continue
                         else:
                             await mux.handle_frame(frame)
+                    elif msg.type == aiohttp.WSMsgType.TEXT:
+                        raise ProtocolError("Unexpected TEXT frame on binary tunnel stream")
                     elif msg.type in {
                         aiohttp.WSMsgType.CLOSE,
                         aiohttp.WSMsgType.CLOSING,
@@ -246,6 +293,8 @@ class TunnelClient:
                     }:
                         raw_code = msg.data if isinstance(msg.data, int) else ws.close_code
                         code = int(raw_code) if raw_code else 0
+                        if disconnect_reason == "connection dropped":
+                            disconnect_reason = f"closed ({code})"
                         if code in TERMINAL_CLOSE_CODES:
                             terminal_error = TunnelTerminatedError(code)
                         return
@@ -255,23 +304,40 @@ class TunnelClient:
                 session_done.set()
 
         async def _heartbeat() -> None:
+            nonlocal disconnect_reason
             while not session_done.is_set() and not self._stop_event.is_set():
+                elapsed = time.monotonic() - last_seen
+                remaining = self._config.watchdog_timeout - elapsed
+                if remaining <= 0:
+                    disconnect_reason = "heartbeat watchdog timeout"
+                    session_done.set()
+                    with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError):
+                        await asyncio.wait_for(
+                            ws.close(code=aiohttp.WSCloseCode.GOING_AWAY),
+                            timeout=2.0,
+                        )
+                    return
+                wait_slice = min(self._config.heartbeat_interval, remaining)
                 try:
-                    await asyncio.wait_for(
-                        session_done.wait(),
-                        timeout=self._config.heartbeat_interval,
-                    )
+                    await asyncio.wait_for(session_done.wait(), timeout=wait_slice)
                     return
                 except TimeoutError:
                     pass
                 if time.monotonic() - last_seen > self._config.watchdog_timeout:
-                    with contextlib.suppress(aiohttp.ClientError, OSError):
-                        await ws.close(code=aiohttp.WSCloseCode.GOING_AWAY)
+                    disconnect_reason = "heartbeat watchdog timeout"
                     session_done.set()
+                    with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError):
+                        await asyncio.wait_for(
+                            ws.close(code=aiohttp.WSCloseCode.GOING_AWAY),
+                            timeout=2.0,
+                        )
                     return
                 nonce = int(time.time() * 1000)
-                with contextlib.suppress(aiohttp.ClientError, OSError):
-                    await ws.send_bytes(encode_frame(encode_heartbeat(nonce)))
+                with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError):
+                    await asyncio.wait_for(
+                        _send_locked(encode_frame(encode_heartbeat(nonce))),
+                        timeout=min(self._config.heartbeat_interval, self._config.watchdog_timeout),
+                    )
 
         async def _stop_watch() -> None:
             stop_task = asyncio.create_task(self._stop_event.wait())
@@ -299,7 +365,7 @@ class TunnelClient:
                 group.create_task(_stop_watch())
         except* ProtocolError as eg:
             raise eg.exceptions[0] from eg
-        except* aiohttp.ClientError as eg:
+        except* (aiohttp.ClientError, OSError, TimeoutError) as eg:
             raise eg.exceptions[0] from eg
         finally:
             session_done.set()
@@ -307,3 +373,4 @@ class TunnelClient:
 
         if terminal_error is not None:
             raise terminal_error
+        return disconnect_reason

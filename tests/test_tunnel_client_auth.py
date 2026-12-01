@@ -22,6 +22,7 @@ from devdoor.tunnel.auth_client import (
     AuthCredentials,
     clear_credentials,
     load_credentials,
+    normalize_relay_url,
     relay_ws_url,
     resolve_auth_token,
     resolve_relay_url,
@@ -317,3 +318,136 @@ def test_cli_login_logout_and_config_commands(
     aliased_json = json.loads(runner.invoke(cli, ["config", "show", "--json"]).output)
     assert aliased_json["relay_url"] == "https://alias.relay.dev"
     assert aliased_json["default_tld"] == ".dev"
+
+
+async def test_relay_tls_enforcement_and_browser_url_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "tls-home"))
+    monkeypatch.delenv("DEVDOOR_ALLOW_INSECURE_RELAY", raising=False)
+    paths = resolve_paths()
+
+    # Non-loopback plaintext HTTP / WS must be rejected unless opt-in allow_insecure=True
+    with pytest.raises(ValueError, match="https://"):
+        normalize_relay_url("http://relay.example.com")
+    with pytest.raises(ValueError, match="https://"):
+        relay_ws_url("ws://10.0.0.5:8080")
+
+    assert (
+        normalize_relay_url("http://relay.example.com", allow_insecure=True)
+        == "http://relay.example.com"
+    )
+    assert normalize_relay_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+    assert normalize_relay_url("http://localhost:8080") == "http://localhost:8080"
+    assert normalize_relay_url("http://[::1]:8080") == "http://[::1]:8080"
+
+    # Non-http(s) / plaintext external auth_url from compromised relay must not open browser
+    async def evil_cli_start(_request: web.Request) -> web.Response:
+        return web.json_response({"code": "c1", "auth_url": "file:///etc/passwd"})
+
+    app_evil = web.Application()
+    app_evil.router.add_post("/api/auth/cli", evil_cli_start)
+    opened: list[str] = []
+    async with _run_mock_relay(app_evil) as relay_url, AuthClient(paths=paths) as client:
+        with pytest.raises(ValueError, match="auth_url"):
+            await client.login_with_browser(
+                relay_url=relay_url,
+                open_browser_fn=lambda url: (opened.append(url), True)[1],
+            )
+    assert opened == []
+
+
+def test_cli_token_stdin_and_insecure_relay_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "stdin-home"))
+    monkeypatch.delenv("DEVDOOR_ALLOW_INSECURE_RELAY", raising=False)
+    paths = resolve_paths()
+
+    async def fake_login_with_token(
+        self: AuthClient, token: str, *, relay_url: str | None = None
+    ) -> AuthCredentials:
+        creds = AuthCredentials(
+            token=token,
+            name="Stdin User",
+            email="stdin@example.com",
+            relay_url=relay_url or DEFAULT_RELAY_URL,
+        )
+        save_credentials(creds, paths=paths)
+        return creds
+
+    monkeypatch.setattr(AuthClient, "login_with_token", fake_login_with_token)
+    cli = _make_auth_cli()
+    runner = CliRunner()
+    plain_cfg = runner.invoke(cli, ["config", "set", "relay-url", "http://relay.example.com"])
+    assert plain_cfg.exit_code != 0
+    assert (
+        runner.invoke(
+            cli,
+            ["config", "set", "relay-url", "http://relay.example.com", "--allow-insecure-relay"],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(cli, ["login", "--token-stdin"], input="bad-plaintext\n").exit_code != 0
+    assert (
+        runner.invoke(cli, ["config", "set", "relay-url", "https://relay.example.com"]).exit_code
+        == 0
+    )
+    stdin_res = runner.invoke(cli, ["login", "--token-stdin"], input="stdin-secret-tok\n")
+    assert stdin_res.exit_code == 0, stdin_res.output
+    saved = load_credentials(paths=paths)
+    assert saved is not None and saved.token == "stdin-secret-tok"
+
+
+async def test_relay_url_and_auth_url_strict_validation_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from devdoor.tunnel.auth_client import resolve_relay_url
+
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "url-edge-home"))
+    paths = resolve_paths()
+
+    assert normalize_relay_url("HTTPS://Relay.Example.COM/") == "https://relay.example.com"
+    for bad_relay in (
+        "",
+        "   ",
+        "https://relay.example.com/\n",
+        "https://relay.example.com\\evil",
+        "https://user@relay.example.com",
+        "https://relay.example.com/?x=1",
+        "https://relay.example.com/#frag",
+        "https://relay.example.com:99999",
+    ):
+        with pytest.raises(ValueError):
+            normalize_relay_url(bad_relay)
+
+    with pytest.raises(ValueError):
+        resolve_relay_url(cli_relay="", paths=paths)
+
+    for bad_auth_url in (
+        "http://relay.example.com/oauth",
+        "https://user@relay.example.com/oauth",
+        "https://relay.example.com/oauth\n",
+    ):
+
+        async def _bad_start(_request: web.Request, url: str = bad_auth_url) -> web.Response:
+            return web.json_response({"code": "c1", "auth_url": url})
+
+        app_bad = web.Application()
+        app_bad.router.add_post("/api/auth/cli", _bad_start)
+        opened: list[str] = []
+
+        def _record_open(url: str, target: list[str] = opened) -> bool:
+            target.append(url)
+            return True
+
+        async with _run_mock_relay(app_bad) as relay_url, AuthClient(paths=paths) as client:
+            with pytest.raises(ValueError, match="auth_url"):
+                await client.login_with_browser(
+                    relay_url=relay_url,
+                    open_browser_fn=_record_open,
+                )
+        assert opened == []

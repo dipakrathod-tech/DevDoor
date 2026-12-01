@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import cast
+from urllib.parse import quote
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +18,7 @@ from devdoor.tunnel.httperr import (
 )
 
 _SUBDOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 RESERVED_SYSTEM_SUBDOMAINS: frozenset[str] = frozenset(
     {
@@ -42,37 +44,95 @@ RESERVED_SYSTEM_SUBDOMAINS: frozenset[str] = frozenset(
     }
 )
 
+_TOKEN_MATCH_BRAND_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "amex",
+        "apple",
+        "aws",
+        "chase",
+        "dhl",
+        "ebay",
+        "fedex",
+        "meta",
+        "okta",
+        "signal",
+        "slack",
+        "ups",
+        "usps",
+        "zoom",
+    }
+)
+
 PROTECTED_BRAND_KEYWORDS: tuple[str, ...] = (
+    "adobe",
     "amazon",
+    "amex",
     "anthropic",
     "apple",
     "auth0",
     "aws",
     "bankofamerica",
     "binance",
+    "cashapp",
     "chase",
+    "citibank",
     "cloudflare",
     "coinbase",
+    "devdoor",
+    "dhl",
     "discord",
+    "docusign",
     "dropbox",
+    "ebay",
     "facebook",
+    "fedex",
     "github",
+    "gitlab",
     "google",
+    "hotmail",
+    "icloud",
+    "instagram",
+    "linkedin",
     "meta",
+    "metamask",
     "microsoft",
     "netflix",
     "okta",
+    "onedrive",
     "openai",
+    "outlook",
     "paypal",
+    "salesforce",
+    "shopify",
+    "signal",
     "slack",
     "stripe",
+    "telegram",
+    "twitter",
+    "ups",
+    "usps",
+    "venmo",
     "vercel",
+    "walmart",
     "wellsfargo",
+    "whatsapp",
+    "yahoo",
+    "zelle",
+    "zoom",
 )
 
 
 class SubdomainValidationError(ValueError):
     """Raised when a requested subdomain fails syntax or brand-protection checks."""
+
+
+def _matches_protected_brand(candidate: str, compact: str, tokens: list[str], brand: str) -> bool:
+    if brand in _TOKEN_MATCH_BRAND_KEYWORDS:
+        return any(
+            tok == brand or (tok.startswith(brand) and tok[len(brand) :].isdigit())
+            for tok in tokens
+        )
+    return brand in compact or brand in candidate
 
 
 def validate_subdomain(raw: str) -> str:
@@ -90,8 +150,9 @@ def validate_subdomain(raw: str) -> str:
         raise SubdomainValidationError(f"Subdomain {candidate!r} is reserved by the relay.")
 
     compact = candidate.replace("-", "")
+    tokens = [tok for tok in candidate.split("-") if tok]
     for brand in PROTECTED_BRAND_KEYWORDS:
-        if brand in compact:
+        if _matches_protected_brand(candidate, compact, tokens, brand):
             raise SubdomainValidationError(
                 f"Subdomain {candidate!r} resembles protected brand {brand!r}."
             )
@@ -135,6 +196,22 @@ class ActiveTunnelRecord(BaseModel):
     ttl_seconds: int | None = None
 
 
+def _encode_path_segment(value: str) -> str:
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or ".." in cleaned
+        or "\\" in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or "%" in cleaned
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned)
+    ):
+        raise ValueError(f"Invalid URL path segment: {value!r}")
+    return quote(cleaned, safe="")
+
+
 class RelayApiClient(ManagedHttpClient):
     """Typed async client for relay domain, subdomain, and active tunnel endpoints."""
 
@@ -145,9 +222,10 @@ class RelayApiClient(ManagedHttpClient):
         token: str,
         session: aiohttp.ClientSession | None = None,
         timeout_seconds: float = 15.0,
+        allow_insecure: bool = False,
     ) -> None:
         super().__init__(session=session, timeout_seconds=timeout_seconds)
-        self._relay_url = normalize_relay_url(relay_url)
+        self._relay_url = normalize_relay_url(relay_url, allow_insecure=allow_insecure)
         cleaned_token = token.strip()
         if not cleaned_token:
             raise RelayRequestError("Not authenticated. Run 'devdoor login' first.")
@@ -189,31 +267,49 @@ class RelayApiClient(ManagedHttpClient):
     async def add_domain(self, domain: str) -> DomainRecord:
         """Register a custom domain via ``POST /api/domains``."""
         normalized = domain.strip().lower().rstrip(".")
-        if not normalized or "." not in normalized:
+        labels = normalized.split(".")
+        if (
+            not normalized
+            or len(normalized) > 253
+            or len(labels) < 2
+            or any(not _DOMAIN_LABEL_RE.fullmatch(lbl) for lbl in labels)
+        ):
             raise ValueError(f"Expected a fully qualified domain name, got {domain!r}")
         payload = await self._request_json("POST", "/api/domains", json_body={"domain": normalized})
         return DomainRecord.model_validate(payload)
 
     async def _resolve_domain_id(self, domain_or_id: str) -> str:
-        target = domain_or_id.strip().lower().rstrip(".")
+        raw_clean = domain_or_id.strip()
+        if not raw_clean or raw_clean in {".", ".."}:
+            raise ValueError(f"Invalid domain or ID: {domain_or_id!r}")
+        target = raw_clean.lower().rstrip(".")
         for item in await self.list_domains():
-            if item.id == domain_or_id or item.domain.lower() == target:
+            if item.id.strip() == raw_clean or item.domain.strip().lower().rstrip(".") == target:
                 return item.id
-        if "." not in domain_or_id:
-            return domain_or_id
+        if (
+            "." not in raw_clean
+            and "/" not in raw_clean
+            and "\\" not in raw_clean
+            and "%" not in raw_clean
+        ):
+            return raw_clean
+        if "." not in raw_clean:
+            raise ValueError(f"Invalid domain ID: {domain_or_id!r}")
         raise RelayRequestError(f"Custom domain {target!r} was not found on your account.")
 
     async def verify_domain(self, domain_or_id: str) -> DomainRecord:
         """Trigger DNS TXT/CNAME verification via ``POST /api/domains/{id}/verify``."""
         domain_id = await self._resolve_domain_id(domain_or_id)
-        payload = await self._request_json("POST", f"/api/domains/{domain_id}/verify")
+        encoded_id = _encode_path_segment(domain_id)
+        payload = await self._request_json("POST", f"/api/domains/{encoded_id}/verify")
         return DomainRecord.model_validate(payload)
 
     async def remove_domain(self, domain_or_id: str, *, force: bool = False) -> None:
         """Delete a registered custom domain via ``DELETE /api/domains/{id}``."""
         domain_id = await self._resolve_domain_id(domain_or_id)
+        encoded_id = _encode_path_segment(domain_id)
         params = {"force": "true"} if force else None
-        await self._request_json("DELETE", f"/api/domains/{domain_id}", params=params)
+        await self._request_json("DELETE", f"/api/domains/{encoded_id}", params=params)
 
     async def list_subdomains(self) -> list[SubdomainRecord]:
         """List reserved subdomains from ``GET /api/subdomains``."""
@@ -230,7 +326,10 @@ class RelayApiClient(ManagedHttpClient):
     async def release_subdomain(self, name: str) -> None:
         """Release a reserved subdomain via ``DELETE /api/subdomains/{name}``."""
         cleaned = name.strip().lower()
-        await self._request_json("DELETE", f"/api/subdomains/{cleaned}")
+        if not _SUBDOMAIN_RE.fullmatch(cleaned):
+            raise SubdomainValidationError(f"Invalid subdomain name: {name!r}")
+        encoded_name = _encode_path_segment(cleaned)
+        await self._request_json("DELETE", f"/api/subdomains/{encoded_name}")
 
     async def list_active_tunnels(self) -> list[ActiveTunnelRecord]:
         """List active public tunnels from ``GET /api/tunnels/active``."""

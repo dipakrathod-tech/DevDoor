@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import time
@@ -11,6 +12,7 @@ import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -43,43 +45,151 @@ class AuthCredentials(BaseModel):
     relay_url: str = DEFAULT_RELAY_URL
 
 
-def normalize_relay_url(raw: str) -> str:
-    """Normalize an HTTP/WS relay base URL to clean scheme without trailing slash."""
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    cleaned = host.strip("[]").rstrip(".").lower()
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
+        return True
+    candidate_ip = cleaned.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(candidate_ip).is_loopback
+    except ValueError:
+        return False
+
+
+def is_insecure_relay_allowed(explicit: bool = False) -> bool:
+    """Return whether explicit flag or ``DEVDOOR_ALLOW_INSECURE_RELAY`` permits plaintext relays."""
+    if explicit:
+        return True
+    raw = os.environ.get("DEVDOOR_ALLOW_INSECURE_RELAY", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _reject_unsafe_url_chars(value: str, *, allow_quotes: bool = True) -> None:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value) or "\\" in value:
+        raise ValueError(f"Unsafe whitespace or control characters in URL: {value!r}")
+    if not allow_quotes and any(ch in value for ch in ('"', "'")):
+        raise ValueError(f"Unsafe quote character in URL: {value!r}")
+
+
+def normalize_relay_url(raw: str, *, allow_insecure: bool = False) -> str:
+    """Normalize an HTTP/WS relay base URL and require HTTPS on non-loopback hosts."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Unsafe control characters in URL: {raw!r}")
     cleaned = raw.strip().rstrip("/")
     if not cleaned:
         raise ValueError("Relay URL must not be empty.")
-    if cleaned.startswith("wss://"):
-        cleaned = "https://" + cleaned.removeprefix("wss://")
-    elif cleaned.startswith("ws://"):
-        cleaned = "http://" + cleaned.removeprefix("ws://")
-    if not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+    _reject_unsafe_url_chars(cleaned)
+    lower = cleaned.lower()
+    if lower.startswith("wss://"):
+        cleaned = "https://" + cleaned[6:]
+    elif lower.startswith("ws://"):
+        cleaned = "http://" + cleaned[5:]
+    elif lower.startswith("https://"):
+        cleaned = "https://" + cleaned[8:]
+    elif lower.startswith("http://"):
+        cleaned = "http://" + cleaned[7:]
+    else:
         raise ValueError(f"Relay URL must use https:// or http://: {raw!r}")
+    try:
+        parsed = urlsplit(cleaned)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid relay URL {raw!r}: {exc}") from exc
+    if not host or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Relay URL must include a clean host without credentials: {raw!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Relay base URL must not contain query or fragment components: {raw!r}")
+    if (
+        parsed.scheme == "http"
+        and not is_insecure_relay_allowed(allow_insecure)
+        and not _is_loopback_host(host)
+    ):
+        raise ValueError(
+            f"Non-loopback relay URL must use https:// (got {raw!r}); "
+            "pass --allow-insecure-relay to override."
+        )
+    normalized_host = host.lower()
+    canonical_host = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+    default_port = 443 if parsed.scheme == "https" else 80
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    base_path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{canonical_host}{port_suffix}{base_path}"
+
+
+def _validate_browser_auth_url(auth_url: str, *, allow_insecure: bool = False) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in auth_url):
+        raise ValueError(f"Unsafe auth_url returned by relay: {auth_url!r}")
+    cleaned = auth_url.strip()
+    try:
+        _reject_unsafe_url_chars(cleaned, allow_quotes=False)
+        parsed = urlsplit(cleaned)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Unsafe auth_url returned by relay: {auth_url!r}") from exc
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"https", "http"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"Unsafe auth_url returned by relay: {auth_url!r}")
+    if (
+        scheme == "http"
+        and not is_insecure_relay_allowed(allow_insecure)
+        and not _is_loopback_host(host)
+    ):
+        raise ValueError(f"Unsafe plaintext auth_url returned by relay: {auth_url!r}")
     return cleaned
+
+
+def resolve_relay_with_source(
+    *,
+    cli_relay: str | None = None,
+    paths: DevDoorPaths | None = None,
+    allow_insecure: bool = False,
+) -> tuple[str, str]:
+    """Resolve ``(relay_url, source)`` (--relay > env > config > auth > default)."""
+    if cli_relay is not None:
+        return normalize_relay_url(cli_relay, allow_insecure=allow_insecure), "cli"
+
+    env_relay = os.environ.get("DEVDOOR_RELAY_URL", "").strip()
+    if env_relay:
+        return normalize_relay_url(env_relay, allow_insecure=allow_insecure), "env"
+
+    cfg = load_global_config(paths)
+    if cfg.relay_url and cfg.relay_url.strip():
+        return normalize_relay_url(cfg.relay_url, allow_insecure=allow_insecure), "config"
+
+    creds = load_credentials(paths)
+    if creds is not None and creds.relay_url and creds.relay_url.strip():
+        return normalize_relay_url(creds.relay_url, allow_insecure=allow_insecure), "auth"
+
+    return DEFAULT_RELAY_URL, "default"
 
 
 def resolve_relay_url(
     *,
     cli_relay: str | None = None,
     paths: DevDoorPaths | None = None,
+    allow_insecure: bool = False,
 ) -> str:
-    """Resolve relay base URL following ``--relay > DEVDOOR_RELAY_URL > config.yaml > default``."""
-    if cli_relay is not None and cli_relay.strip():
-        return normalize_relay_url(cli_relay)
-
-    env_relay = os.environ.get("DEVDOOR_RELAY_URL", "").strip()
-    if env_relay:
-        return normalize_relay_url(env_relay)
-
-    cfg = load_global_config(paths)
-    if cfg.relay_url and cfg.relay_url.strip():
-        return normalize_relay_url(cfg.relay_url)
-
-    return DEFAULT_RELAY_URL
+    """Resolve relay base URL across CLI, env, config.yaml, auth.json, and default."""
+    relay_url, _ = resolve_relay_with_source(
+        cli_relay=cli_relay,
+        paths=paths,
+        allow_insecure=allow_insecure,
+    )
+    return relay_url
 
 
-def relay_ws_url(http_relay_url: str) -> str:
+def relay_ws_url(http_relay_url: str, *, allow_insecure: bool = False) -> str:
     """Convert an HTTP(S) relay base URL to its ``/ws/tunnel`` WebSocket URL."""
-    base = normalize_relay_url(http_relay_url)
+    base = normalize_relay_url(http_relay_url, allow_insecure=allow_insecure)
     if base.startswith("https://"):
         return "wss://" + base.removeprefix("https://") + "/ws/tunnel"
     return "ws://" + base.removeprefix("http://") + "/ws/tunnel"
@@ -120,13 +230,42 @@ def clear_credentials(*, paths: DevDoorPaths | None = None) -> bool:
     return True
 
 
-def resolve_auth_token(*, paths: DevDoorPaths | None = None) -> str | None:
-    """Resolve auth token following ``DEVDOOR_TOKEN > ~/.devdoor/auth.json``."""
+def resolve_auth_token(
+    *,
+    paths: DevDoorPaths | None = None,
+    relay_url: str | None = None,
+) -> str | None:
+    """Resolve auth token following ``DEVDOOR_TOKEN > ~/.devdoor/auth.json``.
+
+    When ``relay_url`` is given, saved credentials in ``auth.json`` are only
+    returned if their ``relay_url`` matches the canonical target relay URL.
+    """
     env_token = os.environ.get("DEVDOOR_TOKEN", "").strip()
     if env_token:
         return env_token
     creds = load_credentials(paths)
-    return creds.token if creds is not None and creds.token else None
+    if creds is None or not creds.token:
+        return None
+    if relay_url is not None:
+        try:
+            target = normalize_relay_url(relay_url, allow_insecure=True)
+            saved = normalize_relay_url(creds.relay_url, allow_insecure=True)
+        except ValueError:
+            return None
+        if target != saved:
+            return None
+    return creds.token
+
+
+def describe_missing_auth(relay_url: str, *, paths: DevDoorPaths | None = None) -> str:
+    """Return a targeted guidance message when no usable token matches ``relay_url``."""
+    creds = load_credentials(paths)
+    if creds is not None and creds.token:
+        return (
+            f"Saved credentials belong to {creds.relay_url}, not {relay_url}. "
+            f"Run 'devdoor login --relay {relay_url}' or set DEVDOOR_TOKEN."
+        )
+    return "Not logged in. Run 'devdoor login' first."
 
 
 def _extract_identity_fields(mapping: dict[object, object]) -> tuple[str, str]:
@@ -151,13 +290,15 @@ class AuthClient(ManagedHttpClient):
         paths: DevDoorPaths | None = None,
         session: aiohttp.ClientSession | None = None,
         timeout_seconds: float = 15.0,
+        allow_insecure: bool = False,
     ) -> None:
         super().__init__(session=session, timeout_seconds=timeout_seconds)
         self._paths = paths or resolve_paths()
+        self._allow_insecure = allow_insecure
 
     async def verify_token(self, token: str, *, relay_url: str) -> AuthCredentials:
         """Validate ``token`` via ``GET /api/me`` and return ``AuthCredentials``."""
-        base = normalize_relay_url(relay_url)
+        base = normalize_relay_url(relay_url, allow_insecure=self._allow_insecure)
         cleaned_token = token.strip()
         if not cleaned_token:
             raise RelayRequestError("Authentication token must not be empty.")
@@ -191,7 +332,7 @@ class AuthClient(ManagedHttpClient):
         provider: str | None = None,
     ) -> tuple[str, str]:
         """Initiate CLI device-poll login via ``POST /api/auth/cli``."""
-        base = normalize_relay_url(relay_url)
+        base = normalize_relay_url(relay_url, allow_insecure=self._allow_insecure)
         body = {"provider": provider} if provider else {}
         try:
             async with self._session().post(f"{base}/api/auth/cli", json=body) as resp:
@@ -203,7 +344,8 @@ class AuthClient(ManagedHttpClient):
         auth_url = data.get("url") or data.get("auth_url")
         if not isinstance(code, str) or not code or not isinstance(auth_url, str) or not auth_url:
             raise RelayRequestError("Relay returned incomplete CLI login initiation payload.")
-        return code, auth_url
+        validated_url = _validate_browser_auth_url(auth_url, allow_insecure=self._allow_insecure)
+        return code, validated_url
 
     async def poll_cli_auth(
         self,
@@ -214,7 +356,7 @@ class AuthClient(ManagedHttpClient):
         timeout: float = 300.0,
     ) -> AuthCredentials:
         """Poll ``GET /api/auth/cli/poll`` until authentication completes or expires."""
-        base = normalize_relay_url(relay_url)
+        base = normalize_relay_url(relay_url, allow_insecure=self._allow_insecure)
         deadline = time.monotonic() + timeout
         last_error: RelayRequestError | None = None
 
@@ -273,10 +415,11 @@ class AuthClient(ManagedHttpClient):
     ) -> AuthCredentials:
         """Run interactive browser device-poll login and save credentials."""
         code, auth_url = await self.start_cli_auth(relay_url=relay_url, provider=provider)
+        validated = _validate_browser_auth_url(auth_url, allow_insecure=self._allow_insecure)
         if notify_fn is not None:
-            notify_fn(f"Open this URL in your browser to authenticate:\n{auth_url}")
-        with contextlib.suppress(OSError):
-            open_browser_fn(auth_url)
+            notify_fn(f"Open this URL in your browser to authenticate:\n{validated}")
+        with contextlib.suppress(OSError, webbrowser.Error):
+            open_browser_fn(validated)
         creds = await self.poll_cli_auth(
             code,
             relay_url=relay_url,

@@ -14,6 +14,7 @@ from devdoor.core.config import resolve_paths
 from devdoor.tunnel.auth_client import AuthCredentials, save_credentials
 from devdoor.tunnel.httperr import RelayRequestError
 from devdoor.tunnel.relay_api import (
+    DomainRecord,
     RelayApiClient,
     SubdomainValidationError,
     validate_subdomain,
@@ -193,9 +194,11 @@ def test_root_cli_help_domain_subdomain_version_and_upgrade(
     for cmd in ("login", "logout", "config", "domain", "subdomain", "version", "upgrade", "update"):
         assert cmd in help_res.output
 
+    from devdoor import __version__
+
     ver_res = runner.invoke(app, ["version"])
     assert ver_res.exit_code == 0
-    assert "0.1.0" in ver_res.output
+    assert __version__ in ver_res.output
 
     async def fake_add(self: RelayApiClient, domain: str) -> object:
         from devdoor.tunnel.relay_api import DomainRecord
@@ -333,3 +336,112 @@ def test_cli_upgrade_detect_and_table_error_paths(
     assert up_check.exit_code == 0
     upd_check = runner.invoke(app, ["update", "--check"])
     assert upd_check.exit_code == 0
+
+
+async def test_subdomain_expanded_brand_blocklist_and_encoded_api_paths() -> None:
+    for brand in (
+        "instagram-verify",
+        "linkedin-jobs",
+        "icloud-unlock",
+        "citibank-auth",
+        "metamask-wallet",
+        "docusign-login",
+        "usps-track",
+    ):
+        with pytest.raises(SubdomainValidationError):
+            validate_subdomain(brand)
+
+    seen_paths: list[str] = []
+
+    async def capture(request: web.Request) -> web.Response:
+        seen_paths.append(request.raw_path)
+        return web.json_response({"id": "dom/id", "domain": "app.example.com", "verified": True})
+
+    async def handle_domains(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "domains": [
+                    {
+                        "id": "dom/id",
+                        "domain": "app.example.com",
+                        "verified": False,
+                    }
+                ]
+            }
+        )
+
+    web_app = web.Application()
+    web_app.router.add_get("/api/domains", handle_domains)
+    web_app.router.add_route("*", "/api/domains/{tail:.*}", capture)
+
+    async with (
+        _run_mock_api(web_app) as relay_url,
+        RelayApiClient(relay_url=relay_url, token="t") as api,
+    ):
+        with pytest.raises(SubdomainValidationError):
+            await api.release_subdomain("../admin")
+        await api.verify_domain("app.example.com")
+        await api.remove_domain("app.example.com", force=True)
+
+    assert any("dom%2Fid" in path for path in seen_paths)
+
+
+async def test_subdomain_token_brand_precision_and_domain_add() -> None:
+    for benign in ("backups", "metadata", "flaws", "purchase", "pineapple-dev", "zoominfo"):
+        assert validate_subdomain(benign) == benign
+
+    for spoof in ("aws1", "usps-track", "apple-login", "chase-bank", "meta-auth"):
+        with pytest.raises(SubdomainValidationError):
+            validate_subdomain(spoof)
+
+    async with RelayApiClient(relay_url="https://relay.example.com", token="t") as api:
+        for bad_domain in ("", "..", "bad domain.com", "https://evil.example.com"):
+            with pytest.raises(ValueError):
+                await api.add_domain(bad_domain)
+
+
+def test_domain_list_allow_insecure_cli_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from devdoor.core.config import GlobalConfig, save_global_config
+
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "dom-insecure-home"))
+    paths = resolve_paths()
+    save_global_config(GlobalConfig(relay_url="http://relay.example.com"), paths=paths)
+    save_credentials(
+        AuthCredentials(
+            token="dd_dom_tok",
+            name="Domain User",
+            email="dom@example.com",
+            relay_url="http://relay.example.com",
+        ),
+        paths=paths,
+    )
+
+    seen_relay_urls: list[str] = []
+    orig_init = RelayApiClient.__init__
+
+    def spy_init(
+        self: RelayApiClient,
+        *,
+        relay_url: str,
+        token: str,
+        allow_insecure: bool = False,
+    ) -> None:
+        seen_relay_urls.append(relay_url)
+        orig_init(self, relay_url=relay_url, token=token, allow_insecure=allow_insecure)
+
+    async def fake_list_domains(self: RelayApiClient) -> list[DomainRecord]:
+        del self
+        return []
+
+    monkeypatch.setattr(RelayApiClient, "__init__", spy_init)
+    monkeypatch.setattr(RelayApiClient, "list_domains", fake_list_domains)
+    runner = CliRunner()
+    denied = runner.invoke(app, ["domain", "list"])
+    assert denied.exit_code != 0
+
+    allowed = runner.invoke(app, ["domain", "list", "--allow-insecure-relay"])
+    assert allowed.exit_code == 0, allowed.output
+    assert seen_relay_urls == ["http://relay.example.com"]

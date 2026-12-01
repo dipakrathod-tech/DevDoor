@@ -9,8 +9,12 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from devdoor.core.config import resolve_paths
-from devdoor.tunnel.auth_client import resolve_auth_token, resolve_relay_url
+from devdoor.core.config import ConfigError, resolve_paths
+from devdoor.tunnel.auth_client import (
+    describe_missing_auth,
+    resolve_auth_token,
+    resolve_relay_url,
+)
 from devdoor.tunnel.httperr import RelayRequestError
 from devdoor.tunnel.relay_api import DomainRecord, RelayApiClient
 
@@ -18,17 +22,21 @@ domain_app = typer.Typer(help="Manage verified custom domains on the relay.")
 subdomain_app = typer.Typer(help="Manage reserved vanity subdomains on the relay.")
 
 
-def _require_client_args(relay: str | None) -> tuple[str, str]:
+def _require_client_args(relay: str | None, *, allow_insecure: bool = False) -> tuple[str, str]:
     paths = resolve_paths()
-    token = resolve_auth_token(paths=paths)
-    if not token:
-        typer.secho("Not logged in. Run 'devdoor login' first.", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1)
     try:
-        relay_url = resolve_relay_url(cli_relay=relay, paths=paths)
-    except ValueError as exc:
+        relay_url = resolve_relay_url(cli_relay=relay, paths=paths, allow_insecure=allow_insecure)
+    except (ConfigError, ValueError) as exc:
         typer.secho(f"Invalid relay URL: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
+    token = resolve_auth_token(paths=paths, relay_url=relay_url)
+    if not token:
+        typer.secho(
+            describe_missing_auth(relay_url, paths=paths),
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
     return relay_url, token
 
 
@@ -46,13 +54,18 @@ def _print_dns_instructions(record: DomainRecord) -> None:
 def domain_add_command(
     fqdn: str = typer.Argument(..., help="Custom fully qualified domain name to register."),
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Register a custom domain and print DNS verification records."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _run() -> DomainRecord:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             return await client.add_domain(fqdn)
 
     try:
@@ -70,18 +83,23 @@ def domain_add_command(
 @domain_app.command("list")
 def domain_list_command(
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """List custom domains registered to your account."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _run() -> list[DomainRecord]:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             return await client.list_domains()
 
     try:
         records = asyncio.run(_run())
-    except RelayRequestError as exc:
+    except (RelayRequestError, ValueError) as exc:
         typer.secho(f"Failed to list domains: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
@@ -104,18 +122,23 @@ def domain_list_command(
 def domain_verify_command(
     fqdn: str = typer.Argument(..., help="Custom domain name or ID to verify."),
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Verify DNS ownership records for a registered custom domain."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _run() -> DomainRecord:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             return await client.verify_domain(fqdn)
 
     try:
         record = asyncio.run(_run())
-    except RelayRequestError as exc:
+    except (RelayRequestError, ValueError) as exc:
         typer.secho(f"Verification failed: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
@@ -132,12 +155,17 @@ def domain_remove_command(
     force: bool = typer.Option(False, "--force", "-f", help="Disconnect active tunnels."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt on conflict."),
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
 ) -> None:
     """Remove a registered custom domain from your account."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _delete(*, use_force: bool) -> None:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             await client.remove_domain(fqdn, force=use_force)
 
     try:
@@ -151,12 +179,15 @@ def domain_remove_command(
                 raise typer.Exit(code=1) from exc
             try:
                 asyncio.run(_delete(use_force=True))
-            except RelayRequestError as retry_exc:
+            except (RelayRequestError, ValueError) as retry_exc:
                 typer.secho(f"Remove failed: {retry_exc}", fg=typer.colors.RED, err=True)
                 raise typer.Exit(code=1) from retry_exc
         else:
             typer.secho(f"Remove failed: {exc}", fg=typer.colors.RED, err=True)
             raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        typer.secho(f"Remove failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     typer.echo(f"Removed custom domain {fqdn}.")
 
@@ -164,19 +195,24 @@ def domain_remove_command(
 @subdomain_app.command("list")
 def subdomain_list_command(
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """List reserved vanity subdomains on your account."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _run() -> list[dict[str, object]]:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             records = await client.list_subdomains()
             return [item.model_dump() for item in records]
 
     try:
         items = asyncio.run(_run())
-    except RelayRequestError as exc:
+    except (RelayRequestError, ValueError) as exc:
         typer.secho(f"Failed to list subdomains: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
@@ -197,17 +233,22 @@ def subdomain_list_command(
 def subdomain_release_command(
     name: str = typer.Argument(..., help="Reserved subdomain name to release."),
     relay: str | None = typer.Option(None, "--relay", help="Override relay URL."),
+    allow_insecure_relay: bool = typer.Option(
+        False, "--allow-insecure-relay", help="Allow plaintext http:// relay URLs."
+    ),
 ) -> None:
     """Release a reserved vanity subdomain back to the shared pool."""
-    relay_url, token = _require_client_args(relay)
+    relay_url, token = _require_client_args(relay, allow_insecure=allow_insecure_relay)
 
     async def _run() -> None:
-        async with RelayApiClient(relay_url=relay_url, token=token) as client:
+        async with RelayApiClient(
+            relay_url=relay_url, token=token, allow_insecure=allow_insecure_relay
+        ) as client:
             await client.release_subdomain(name)
 
     try:
         asyncio.run(_run())
-    except RelayRequestError as exc:
+    except (RelayRequestError, ValueError) as exc:
         typer.secho(f"Failed to release subdomain: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
