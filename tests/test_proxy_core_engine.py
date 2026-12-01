@@ -289,3 +289,39 @@ async def test_launch_detached_process_starts_real_engine_child(
             paths=resolve_paths(),
             ready_timeout=0.2,
         )
+
+
+async def test_engine_reload_updates_forwarder_record_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from devdoor.core.events import TrafficEventBus
+    from devdoor.proxy.forwarder import Forwarder
+
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "reload-secrets-home"))
+    paths = resolve_paths()
+    save_global_config(GlobalConfig(record_secrets=False), paths=paths)
+
+    bus = TrafficEventBus()
+    forwarder = Forwarder(bus, record_secrets=False)
+    engine = DevDoorEngine(
+        paths=paths,
+        event_bus=bus,
+        forwarder=forwarder,
+    )
+    state = await engine.start()
+    try:
+        assert forwarder.record_secrets is False
+        save_global_config(GlobalConfig(record_secrets=True), paths=paths)
+        async with (
+            aiohttp.ClientSession() as client,
+            client.post(
+                f"{state.control_url}/_control/reload",
+                headers={"Authorization": f"Bearer {state.token}"},
+            ) as resp,
+        ):
+            assert resp.status == 200
+        assert forwarder.record_secrets is True
+    finally:
+        await engine.stop()
+        await forwarder.close()

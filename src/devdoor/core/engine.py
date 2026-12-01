@@ -12,10 +12,11 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 import aiohttp
 import psutil
@@ -37,6 +38,15 @@ from devdoor.proxy.forwarder import Forwarder
 ReloadHook = Callable[[GlobalConfig], Awaitable[None] | None]
 ShutdownHook = Callable[[], Awaitable[None] | None]
 ControlExtender = Callable[[web.Application], None]
+DEVDOOR_BLOCKED_PORTS_KEY: web.AppKey[set[int]] = web.AppKey("devdoor_blocked_ports", set)
+
+
+def control_events_ws_url(control_url: str) -> str:
+    """Convert an HTTP(S) control base URL into a ``/_control/events`` WebSocket URL."""
+    parsed = urlsplit(control_url)
+    ws_scheme = "wss" if parsed.scheme.lower() in {"https", "wss"} else "ws"
+    base_path = parsed.path.rstrip("/")
+    return f"{ws_scheme}://{parsed.netloc}{base_path}/_control/events"
 
 
 class DaemonState(BaseModel):
@@ -256,6 +266,7 @@ class DevDoorEngine:
         event_bus: TrafficEventBus | None = None,
         forwarder: Forwarder | None = None,
         control_port: int = 0,
+        blocked_ports: Iterable[int] = (),
         reload_callback: ReloadHook | None = None,
         shutdown_callback: ShutdownHook | None = None,
         control_app_extender: ControlExtender | None = None,
@@ -264,8 +275,16 @@ class DevDoorEngine:
         self._global_config = load_global_config(self._paths)
         self._router = router or Router.from_global(self._global_config)
         self._event_bus = event_bus or TrafficEventBus()
-        self._forwarder = forwarder or Forwarder(self._event_bus)
+        extra_tlds = (self._global_config.default_tld,) if self._global_config.default_tld else ()
+        self._forwarder = forwarder or Forwarder(
+            self._event_bus,
+            connect_timeout=self._global_config.connect_timeout_seconds,
+            record_secrets=self._global_config.record_secrets,
+            cors_allowed_origins=tuple(self._global_config.cors_allowed_origins),
+            extra_local_tlds=extra_tlds,
+        )
         self._control_port = control_port
+        self._blocked_ports = frozenset(blocked_ports)
         self._reload_callback = reload_callback
         self._shutdown_callback = shutdown_callback
         self._control_app_extender = control_app_extender
@@ -305,7 +324,8 @@ class DevDoorEngine:
                 return web.json_response({"error": "unauthorized"}, status=401)
             return await handler(request)
 
-        app = web.Application(client_max_size=0, middlewares=[_bearer_auth])
+        app = web.Application(client_max_size=2 * 1024 * 1024, middlewares=[_bearer_auth])
+        app[DEVDOOR_BLOCKED_PORTS_KEY] = set(self._blocked_ports)
         app.router.add_get("/_control/status", self._handle_status)
         app.router.add_post("/_control/reload", self._handle_reload)
         app.router.add_post("/_control/shutdown", self._handle_shutdown)
@@ -320,20 +340,25 @@ class DevDoorEngine:
             return self._state
 
         self._global_config = load_global_config(self._paths)
+        self._forwarder.set_record_secrets(self._global_config.record_secrets)
         if not self._router.domains and self._global_config.domains:
             self._router.reload_global(self._global_config)
 
         app = self._build_control_app()
         runner = web.AppRunner(app)
         await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", self._control_port)
-        await site.start()
+        try:
+            site = web.TCPSite(runner, "127.0.0.1", self._control_port)
+            await site.start()
 
-        if not runner.addresses:
+            if not runner.addresses:
+                raise RuntimeError("Failed to bind loopback control server.")
+
+            bound_port = int(runner.addresses[0][1])
+            app[DEVDOOR_BLOCKED_PORTS_KEY].add(bound_port)
+        except BaseException:
             await runner.cleanup()
-            raise RuntimeError("Failed to bind loopback control server.")
-
-        bound_port = int(runner.addresses[0][1])
+            raise
         self._runner = runner
         self._state = DaemonState(
             pid=os.getpid(),
@@ -387,31 +412,40 @@ class DevDoorEngine:
         if self._stopping or self._shutdown_requested:
             return web.json_response({"error": "shutting_down"}, status=503)
         domains_map = self._global_config.domains
-        unique_ports: set[int] = set()
+        default_host = self._global_config.upstream_host
+        unique_targets: set[tuple[str, int]] = set()
         for entry in domains_map.values():
-            unique_ports.add(entry.port)
+            entry_host = entry.host or default_host
+            unique_targets.add((entry_host, entry.port))
             for route in entry.routes:
-                unique_ports.add(route.port)
+                unique_targets.add((route.host or entry_host, route.port))
 
-        port_list = sorted(unique_ports)
-        health_results = await asyncio.gather(*(check_upstream_tcp(port) for port in port_list))
-        health_by_port = dict(zip(port_list, health_results, strict=True))
+        target_list = sorted(unique_targets)
+        health_results = await asyncio.gather(
+            *(check_upstream_tcp(port, host=host) for host, port in target_list)
+        )
+        health_by_target = dict(zip(target_list, health_results, strict=True))
 
         domain_payloads: list[dict[str, object]] = []
         for domain in sorted(domains_map.keys()):
             entry = domains_map[domain]
+            entry_host = entry.host or default_host
             domain_payloads.append(
                 {
                     "domain": domain,
+                    "host": entry_host,
                     "port": entry.port,
-                    "healthy": health_by_port.get(entry.port, False),
+                    "healthy": health_by_target.get((entry_host, entry.port), False),
                     "project_dir": entry.project_dir,
                     "routes": [
                         {
                             "path": route.path,
+                            "host": route.host or entry_host,
                             "port": route.port,
                             "strip_prefix": route.strip_prefix,
-                            "healthy": health_by_port.get(route.port, False),
+                            "healthy": health_by_target.get(
+                                (route.host or entry_host, route.port), False
+                            ),
                         }
                         for route in entry.routes
                     ],
@@ -432,6 +466,12 @@ class DevDoorEngine:
             return web.json_response({"error": "shutting_down"}, status=503)
         config = load_global_config(self._paths)
         self._global_config = config
+        self._forwarder.set_record_secrets(config.record_secrets)
+        extra_tlds = (config.default_tld,) if config.default_tld else ()
+        self._forwarder.set_cors_allowed_origins(
+            config.cors_allowed_origins,
+            extra_local_tlds=extra_tlds,
+        )
         self._router.reload_global(config)
         if self._reload_callback is not None:
             result = self._reload_callback(config)
