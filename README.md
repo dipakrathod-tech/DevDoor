@@ -73,11 +73,11 @@ devdoor stop myapp                                      # stop one domain
 devdoor stop                                            # stop all domains
 ```
 
-Bare names default to `.test` on macOS/Linux (or `.localhost` in zero-admin Windows mode). You can specify any custom TLD explicitly:
+Bare names default to `.test` on macOS/Linux (or `.localhost` in zero-admin Windows mode; override globally with `devdoor config set default-tld ...`). You can specify any custom TLD or upstream host explicitly:
 
 ```bash
-devdoor start app.loc --port 3000     # https://app.loc → localhost:3000
-devdoor start my.demo --port 4000     # https://my.demo → localhost:4000
+devdoor start app.loc --port 3000                 # https://app.loc -> 127.0.0.1:3000
+devdoor start my.demo --port 4000 --host ::1      # https://my.demo -> [::1]:4000
 ```
 
 > **Note:** Avoid `.local`—it is reserved for mDNS and can cause slow DNS lookups on macOS and Linux.
@@ -86,6 +86,7 @@ Route multiple URL paths under one domain:
 
 ```bash
 devdoor start myapp --port 3000 --route /api=8080 --route /ws=9000 --cors
+devdoor start myapp --port 3000 --no-cors
 ```
 
 Or declare services in `devdoor.yaml` (or `.devdoor.yaml`) at your project root:
@@ -116,20 +117,33 @@ Authenticate via browser OAuth (`GitHub` / `OIDC`) or an API token, then share a
 ```bash
 devdoor login                                         # browser OAuth device flow
 devdoor login --token dd_your_api_token               # headless / CI / self-hosted token
+printf '%s\n' "$DEVDOOR_TOKEN" | devdoor login --token-stdin  # read token without shell history
 devdoor logout                                        # clear stored local credentials
 devdoor config set relay https://tunnel.example.com   # point to your own devdoor-relay
-devdoor config show                                   # inspect current config
+devdoor config set upstream-host ::1                  # default upstream host (default: 127.0.0.1)
+devdoor config set control-port 19500                 # fixed loopback control port (0 = ephemeral)
+devdoor config set connect-timeout 5.0                # upstream TCP connect timeout (seconds)
+devdoor config set max-exchanges 1000                 # bounded inspector.db history size
+devdoor config set cors-origins https://app.example.com  # default public CORS allowlist
+devdoor config unset cors-origins                     # clear optional setting back to default
+devdoor config set record-secrets false               # default: redact Cookie/Authorization at capture
+devdoor config show                                   # inspect current config & relay source
 
 devdoor share --port 3000                             # random subdomain
 devdoor share myapp                                   # share multi-route devdoor.yaml service
+devdoor share --port 3000 --host ::1                  # forward tunnel traffic to non-IPv4 loopback
 devdoor share --port 3000 --subdomain demo            # reserved vanity subdomain
-devdoor share --port 3000 --password secret           # password-protected tunnel (HTTP Basic Auth)
+devdoor share --port 3000 --password-stdin            # read Basic Auth passphrase from stdin (or DEVDOOR_SHARE_PASSWORD)
 devdoor share --port 3000 --ttl 30m                   # auto-expire after 30 minutes
 devdoor share --port 3000 --domain api.example.com    # verified custom domain
 devdoor share --port 3000 --preserve-host             # preserve incoming public Host header
-devdoor share --port 3000 --cors                      # inject dev CORS headers
+devdoor share --port 3000 --cors                      # non-credentialed wildcard CORS (*)
+devdoor share --port 3000 --cors-origin https://app.example.com  # credentialed CORS allowlist
 devdoor share --port 3000 --tui                       # live Textual inspector during share
+devdoor list --relay https://tunnel.example.com       # inspect local domains + relay tunnels
 ```
+
+Non-loopback relay endpoints require `https://` (`wss://` for `/ws/tunnel`) by default; pass `--allow-insecure-relay` (or set `DEVDOOR_ALLOW_INSECURE_RELAY=1`) only on trusted private networks. Captured traffic in `inspector.db` respects `log_mode` (`full` / `minimal` / `off`) and redacts `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and `X-Api-Key` headers at capture time unless `--record-secrets` or `devdoor config set record-secrets true` is enabled.
 
 Manage verified custom domains and reserved vanity subdomains:
 
@@ -164,10 +178,23 @@ devdoor logs --follow myapp            # tail logs for one domain (-f)
 devdoor logs --flush                   # clear stored logs from inspector.db
 
 devdoor doctor                         # verify CA, trust store, port forwarding, hosts, certs
+devdoor reset --dry-run                # preview OS cleanup without modifying files
+devdoor reset                          # safely undo OS changes & domains (keeps login & inspector.db)
+devdoor reset --all                    # also remove auth.json, config.yaml, and inspector.db
 devdoor upgrade                        # upgrade devdoor via uv/pipx/pip (alias: update)
 devdoor version                        # print version and Python runtime
-devdoor uninstall                      # remove CA, trust, hosts entries, firewall rules, ~/.devdoor
+devdoor uninstall                      # full OS undo + remove DevDoor files under ~/.devdoor
 ```
+
+### Safely Undoing System Changes (`reset` / Manual Fallback)
+
+Always run `devdoor reset` (or `devdoor uninstall`) **before** removing the package with `uv tool uninstall devdoor` or `pip uninstall devdoor`. `devdoor reset` probes each subsystem first, validates `/etc/pf.conf` before reloading on macOS, only deletes `# devdoor` entries in `/etc/hosts` and DevDoor-owned port-forwarding rules, and preserves `~/.devdoor/ca/` if an OS step fails so you can retry cleanly.
+
+If you already removed the CLI binary before resetting:
+
+- **macOS:** Remove `# devdoor` lines from `/etc/hosts`, remove `com.devdoor` anchor lines from `/etc/pf.conf`, delete `/etc/pf.anchors/com.devdoor`, run `sudo pfctl -a com.devdoor -F all && sudo pfctl -vnf /etc/pf.conf && sudo pfctl -f /etc/pf.conf`, and run `sudo security delete-certificate -t -c "DevDoor Root CA" /Library/Keychains/System.keychain`.
+- **Linux:** Remove `# devdoor` lines from `/etc/hosts`, delete `/usr/local/share/ca-certificates/devdoor.crt` (or `/etc/pki/ca-trust/source/anchors/devdoor.crt`) and refresh trust (`sudo update-ca-certificates --fresh` or `sudo update-ca-trust extract`), and delete only the `DEVDOOR` `iptables -t nat` chain or `ip devdoor` `nft` table.
+- **Windows:** Run `certutil -user -delstore Root "DevDoor Root CA"`, remove `# devdoor` lines from `%SystemRoot%\System32\drivers\etc\hosts`, and delete DevDoor `netsh interface portproxy` rules (`connectport=10080` / `10443`) if elevated `.test` mode was used.
 
 ## Contributing
 

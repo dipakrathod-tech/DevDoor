@@ -44,7 +44,7 @@ body:
     attributes:
       label: DevDoor & Python Version
       description: Output of `devdoor version`
-      placeholder: devdoor 0.1.0 (Python 3.15.2)
+      placeholder: devdoor 0.2.0 (Python 3.15.2)
     validations:
       required: true
   - type: textarea
