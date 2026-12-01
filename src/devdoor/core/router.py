@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from devdoor.core.config import GlobalConfig, LogMode, ProjectConfig, RouteConfig, ServiceConfig
+from devdoor.core.config import (
+    DEFAULT_UPSTREAM_HOST,
+    GlobalConfig,
+    LogMode,
+    ProjectConfig,
+    RouteConfig,
+    ServiceConfig,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,12 +26,14 @@ class RouteMatch:
     strip_prefix: bool
     cors: bool
     log_mode: LogMode
+    upstream_host: str = DEFAULT_UPSTREAM_HOST
 
 
 @dataclass(frozen=True, slots=True)
 class _CompiledService:
     domain: str
     default_port: int
+    default_host: str
     routes: tuple[RouteConfig, ...]
     cors: bool
     log_mode: LogMode
@@ -72,6 +81,7 @@ def _compile_table(
     *,
     default_cors: bool,
     default_log_mode: LogMode,
+    default_host: str = DEFAULT_UPSTREAM_HOST,
 ) -> dict[str, _CompiledService]:
     table: dict[str, _CompiledService] = {}
     for service in services:
@@ -82,6 +92,7 @@ def _compile_table(
         table[domain] = _CompiledService(
             domain=domain,
             default_port=service.port,
+            default_host=service.host or default_host,
             routes=sorted_routes,
             cors=default_cors if service.cors is None else service.cors,
             log_mode=default_log_mode if service.log_mode is None else service.log_mode,
@@ -96,12 +107,18 @@ class Router:
         self._table: dict[str, _CompiledService] = dict(table or {})
 
     @classmethod
-    def from_project(cls, project: ProjectConfig) -> Router:
+    def from_project(
+        cls,
+        project: ProjectConfig,
+        *,
+        default_host: str = DEFAULT_UPSTREAM_HOST,
+    ) -> Router:
         """Build a ``Router`` from a validated ``ProjectConfig``."""
         table = _compile_table(
             project.services,
             default_cors=project.cors,
             default_log_mode=project.log_mode,
+            default_host=default_host,
         )
         return cls(table)
 
@@ -112,6 +129,7 @@ class Router:
             config.domains.values(),
             default_cors=config.cors,
             default_log_mode=config.log_mode,
+            default_host=config.upstream_host,
         )
         return cls(table)
 
@@ -130,6 +148,7 @@ class Router:
             config.domains.values(),
             default_cors=config.cors,
             default_log_mode=config.log_mode,
+            default_host=config.upstream_host,
         )
 
     def match(self, host: str, raw_target: str) -> RouteMatch | None:
@@ -150,6 +169,7 @@ class Router:
                     strip_prefix=route.strip_prefix,
                     cors=service.cors,
                     log_mode=service.log_mode,
+                    upstream_host=route.host or service.default_host,
                 )
 
         return RouteMatch(
@@ -160,4 +180,5 @@ class Router:
             strip_prefix=False,
             cors=service.cors,
             log_mode=service.log_mode,
+            upstream_host=service.default_host,
         )

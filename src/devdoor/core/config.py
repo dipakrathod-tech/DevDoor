@@ -10,7 +10,8 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -31,6 +32,9 @@ else:
 DEFAULT_HTTP_PORT = 10080
 DEFAULT_HTTPS_PORT = 10443
 DEFAULT_TLD = ".test"
+DEFAULT_UPSTREAM_HOST = "127.0.0.1"
+DEFAULT_CONNECT_TIMEOUT_S = 5.0
+DEFAULT_INSPECTOR_MAX_EXCHANGES = 1000
 MAX_DOMAIN_LENGTH = 253
 CONFIG_FILENAMES = ("devdoor.yaml", ".devdoor.yaml")
 
@@ -39,6 +43,102 @@ LogMode = Literal["full", "minimal", "off"]
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _DURATION_TOKEN_RE = re.compile(r"(\d+)([smhd])")
 _DURATION_UNITS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_default_tld(raw: str) -> str:
+    """Validate and normalize a TLD suffix (e.g. ``test`` or ``.localhost``)."""
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed) or trimmed.endswith("."):
+        raise ValueError(f"Invalid default TLD: {raw!r}")
+    label = trimmed.lstrip(".").lower()
+    if not label or "." in label or not _LABEL_RE.fullmatch(label):
+        raise ValueError(f"Invalid default TLD: {raw!r}")
+    return f".{label}"
+
+
+def normalize_upstream_host(raw: str) -> str:
+    """Validate and normalize a local upstream IP/hostname (supports IPv4, IPv6, localhost)."""
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if (
+        not cleaned
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or any(ch in cleaned for ch in ("/", "\\", "?", "#", "@"))
+    ):
+        raise ValueError(f"Invalid upstream host: {raw!r}")
+    if ":" not in cleaned and not all(ch.isalnum() or ch in ".-" for ch in cleaned):
+        raise ValueError(f"Invalid upstream host: {raw!r}")
+    return cleaned
+
+
+def format_host_port(host: str, port: int) -> str:
+    """Format ``host:port`` safely, bracketing IPv6 literals."""
+    normalized = normalize_upstream_host(host)
+    bracketed = f"[{normalized}]" if ":" in normalized else normalized
+    return f"{bracketed}:{port}"
+
+
+class SafeUrlParts(NamedTuple):
+    """Parsed URL components with validated port and lowercased scheme/host."""
+
+    scheme: str
+    hostname: str
+    port: int | None
+    path: str
+    query: str
+    fragment: str
+    username: str | None
+    password: str | None
+
+
+def safe_urlsplit(raw: str) -> SafeUrlParts | None:
+    """Split a URL safely without raising on invalid ports or control characters."""
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw) or "\\" in raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    return SafeUrlParts(
+        scheme=parsed.scheme.lower(),
+        hostname=(host or "").rstrip(".").lower(),
+        port=port,
+        path=parsed.path,
+        query=parsed.query,
+        fragment=parsed.fragment,
+        username=parsed.username,
+        password=parsed.password,
+    )
+
+
+def normalize_cors_origin(raw: str) -> str:
+    """Validate and canonicalize an HTTP(S) CORS Origin value."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Invalid control character in CORS origin: {raw!r}")
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("CORS origin must not be empty.")
+    parts = safe_urlsplit(cleaned)
+    if parts is None:
+        raise ValueError(f"Invalid CORS origin: {raw!r}")
+    scheme, host, port, path, query, fragment, user, pwd = parts
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or user is not None
+        or pwd is not None
+        or path not in {"", "/"}
+        or query
+        or fragment
+    ):
+        raise ValueError(f"Invalid CORS origin (must be scheme://host[:port]): {raw!r}")
+    bracketed = f"[{host}]" if ":" in host else host
+    default_port = 80 if scheme == "http" else 443
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{bracketed}{port_suffix}"
 
 
 def parse_log_mode(raw: str) -> LogMode:
@@ -176,9 +276,9 @@ def _ensure_secure_dir(directory: Path) -> None:
         os.chmod(directory, 0o700)
 
 
-def _reject_bool_port(value: object) -> object:
+def _reject_bool_int(value: object, *, label: str = "integer") -> object:
     if isinstance(value, bool):
-        raise ValueError("Port must be an integer between 1 and 65535, not a boolean.")
+        raise ValueError(f"Expected {label}, not a boolean.")
     return value
 
 
@@ -189,12 +289,18 @@ class RouteConfig(BaseModel):
 
     path: str
     port: int = Field(ge=1, le=65535)
+    host: str | None = None
     strip_prefix: bool = True
 
     @field_validator("port", mode="before")
     @classmethod
     def _validate_port_type(cls, value: object) -> object:
-        return _reject_bool_port(value)
+        return _reject_bool_int(value, label="port 1..65535")
+
+    @field_validator("host")
+    @classmethod
+    def _validate_host(cls, value: str | None) -> str | None:
+        return normalize_upstream_host(value) if value is not None else None
 
     @field_validator("path")
     @classmethod
@@ -225,6 +331,7 @@ class ServiceConfig(BaseModel):
     name: str | None = None
     domain: str
     port: int = Field(ge=1, le=65535)
+    host: str | None = None
     routes: list[RouteConfig] = Field(default_factory=_empty_routes)
     cors: bool | None = None
     log_mode: LogMode | None = None
@@ -232,7 +339,12 @@ class ServiceConfig(BaseModel):
     @field_validator("port", mode="before")
     @classmethod
     def _validate_port_type(cls, value: object) -> object:
-        return _reject_bool_port(value)
+        return _reject_bool_int(value, label="port 1..65535")
+
+    @field_validator("host")
+    @classmethod
+    def _validate_host(cls, value: str | None) -> str | None:
+        return normalize_upstream_host(value) if value is not None else None
 
     @field_validator("domain")
     @classmethod
@@ -287,20 +399,54 @@ class GlobalConfig(BaseModel):
     default_tld: str | None = None
     log_mode: LogMode = "full"
     cors: bool = False
+    cors_allowed_origins: list[str] = Field(default_factory=list)
+    record_secrets: bool = False
     http_port: int = Field(default=DEFAULT_HTTP_PORT, ge=1, le=65535)
     https_port: int = Field(default=DEFAULT_HTTPS_PORT, ge=1, le=65535)
+    control_port: int = Field(default=0, ge=0, le=65535)
+    upstream_host: str = DEFAULT_UPSTREAM_HOST
+    connect_timeout_seconds: float = Field(default=DEFAULT_CONNECT_TIMEOUT_S, gt=0.0, le=300.0)
+    inspector_max_exchanges: int = Field(default=DEFAULT_INSPECTOR_MAX_EXCHANGES, ge=1, le=100_000)
     domains: dict[str, RegisteredService] = Field(default_factory=_empty_domains)
 
-    @field_validator("http_port", "https_port", mode="before")
+    @field_validator(
+        "http_port",
+        "https_port",
+        "control_port",
+        "inspector_max_exchanges",
+        mode="before",
+    )
     @classmethod
-    def _validate_port_types(cls, value: object) -> object:
-        return _reject_bool_port(value)
+    def _validate_int_fields(cls, value: object) -> object:
+        return _reject_bool_int(value)
+
+    @field_validator("default_tld")
+    @classmethod
+    def _validate_default_tld(cls, value: str | None) -> str | None:
+        return parse_default_tld(value) if value is not None else None
+
+    @field_validator("upstream_host")
+    @classmethod
+    def _validate_upstream_host(cls, value: str) -> str:
+        return normalize_upstream_host(value)
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _validate_cors_origins(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(normalize_cors_origin(item) for item in value))
 
     @model_validator(mode="after")
-    def _validate_domain_keys(self) -> GlobalConfig:
+    def _validate_ports_and_domain_keys(self) -> GlobalConfig:
+        if self.http_port == self.https_port:
+            raise ValueError(f"http_port and https_port must be distinct (both {self.http_port}).")
+        if self.control_port != 0 and self.control_port in {self.http_port, self.https_port}:
+            raise ValueError(
+                f"control_port ({self.control_port}) cannot match http_port or https_port."
+            )
+        effective_tld = self.default_tld or DEFAULT_TLD
         normalized: dict[str, RegisteredService] = {}
         for key, entry in self.domains.items():
-            key_norm = validate_domain(key).domain
+            key_norm = validate_domain(key, default_tld=effective_tld).domain
             if key_norm != entry.domain:
                 raise ValueError(
                     f"Registered domain key {key!r} does not match service domain {entry.domain!r}"
