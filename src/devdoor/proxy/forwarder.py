@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import time
 from collections.abc import AsyncIterator, Iterable
@@ -13,7 +14,18 @@ import aiohttp
 from aiohttp import web
 from multidict import CIMultiDict
 
-from devdoor.core.events import BodyTapBuffer, TrafficEventBus, TrafficSource
+from devdoor.core.config import (
+    DEFAULT_CONNECT_TIMEOUT_S,
+    format_host_port,
+    normalize_cors_origin,
+    safe_urlsplit,
+)
+from devdoor.core.events import (
+    BodyTapBuffer,
+    TrafficEventBus,
+    TrafficSource,
+    prepare_exchange_capture,
+)
 from devdoor.core.router import RouteMatch
 
 HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -38,8 +50,8 @@ _WS_HANDSHAKE_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_CONNECT_TIMEOUT_S = 5.0
 _DEFAULT_CORS_ALLOW_HEADERS = "Accept, Authorization, Content-Type, X-Requested-With"
+_BUILTIN_LOCAL_TLDS: tuple[str, ...] = (".localhost", ".test", ".local")
 
 
 def _connection_tokens(headers: Iterable[tuple[str, str]]) -> set[str]:
@@ -96,17 +108,97 @@ def build_upstream_headers(
     return out
 
 
+def _safe_allow_origins_list(origins: Iterable[str]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for item in origins:
+        cleaned = item.strip()
+        if not cleaned or cleaned == "*":
+            continue
+        with suppress(ValueError):
+            norm = normalize_cors_origin(cleaned)
+            if norm not in normalized:
+                normalized.append(norm)
+    return tuple(normalized)
+
+
+def is_local_dev_origin(origin: str, *, extra_local_tlds: Iterable[str] = ()) -> bool:
+    """Return whether ``origin`` is a valid loopback or local dev TLD HTTP(S) origin."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in origin):
+        return False
+    parts = safe_urlsplit(origin.strip())
+    if parts is None:
+        return False
+    scheme, host, _port, path, query, fragment, user, pwd = parts
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or user is not None
+        or pwd is not None
+        or path not in {"", "/"}
+        or query
+        or fragment
+    ):
+        return False
+    custom_tlds = tuple(
+        "." + tld.strip().lower().lstrip(".")
+        for tld in extra_local_tlds
+        if tld and tld.strip().lstrip(".")
+    )
+    allowed_tlds = (*_BUILTIN_LOCAL_TLDS, *custom_tlds)
+    if host == "localhost" or host.endswith(allowed_tlds):
+        return True
+    candidate_ip = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(candidate_ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _sanitize_allow_headers(raw: str | None) -> str:
+    if not raw or any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in raw):
+        return _DEFAULT_CORS_ALLOW_HEADERS
+    cleaned = raw.strip()
+    return cleaned or _DEFAULT_CORS_ALLOW_HEADERS
+
+
 def build_downstream_headers(
     raw_headers: Iterable[tuple[str, str]],
     *,
     cors_enabled: bool,
     request_origin: str | None,
     request_headers: str | None = None,
+    allowed_origins: tuple[str, ...] = (),
+    allow_credentials: bool | None = None,
+    extra_local_tlds: Iterable[str] = (),
 ) -> CIMultiDict[str]:
-    """Filter hop-by-hop response headers and optionally apply dev CORS headers."""
+    """Filter hop-by-hop response headers and safely apply development CORS headers."""
     header_list = list(raw_headers)
     blocked = set(HOP_BY_HOP_HEADERS) | _connection_tokens(header_list)
-    apply_cors = cors_enabled and bool(request_origin)
+    raw_origin = request_origin.strip() if request_origin else None
+    normalized_origin: str | None = None
+    if raw_origin and raw_origin != "*":
+        with suppress(ValueError):
+            normalized_origin = normalize_cors_origin(raw_origin)
+    clean_allowed = _safe_allow_origins_list(allowed_origins)
+
+    allow_origin_value: str | None = None
+    grant_credentials = False
+    if cors_enabled and raw_origin is not None:
+        if clean_allowed:
+            if normalized_origin is not None and normalized_origin in clean_allowed:
+                allow_origin_value = raw_origin
+                grant_credentials = True if allow_credentials is None else allow_credentials
+        elif allow_credentials is False:
+            allow_origin_value = "*"
+            grant_credentials = False
+        elif is_local_dev_origin(raw_origin, extra_local_tlds=extra_local_tlds):
+            allow_origin_value = raw_origin
+            grant_credentials = True if allow_credentials is None else allow_credentials
+        else:
+            allow_origin_value = "*"
+            grant_credentials = False
+
+    apply_cors = allow_origin_value is not None
 
     out: CIMultiDict[str] = CIMultiDict()
     for name, value in header_list:
@@ -117,13 +209,19 @@ def build_downstream_headers(
             continue
         out.add(name, value)
 
-    if apply_cors and request_origin is not None:
-        out["Access-Control-Allow-Origin"] = request_origin
+    if allow_origin_value is not None:
+        out["Access-Control-Allow-Origin"] = allow_origin_value
         out["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"
-        out["Access-Control-Allow-Headers"] = request_headers or _DEFAULT_CORS_ALLOW_HEADERS
-        out["Access-Control-Allow-Credentials"] = "true"
+        out["Access-Control-Allow-Headers"] = _sanitize_allow_headers(request_headers)
         out["Access-Control-Max-Age"] = "86400"
-        out["Vary"] = "Origin"
+        if grant_credentials and allow_origin_value != "*":
+            out["Access-Control-Allow-Credentials"] = "true"
+        if allow_origin_value != "*":
+            existing_vary = [v.strip() for v in out.getall("Vary", []) if v.strip()]
+            tokens = [t.strip() for v in existing_vary for t in v.split(",") if t.strip()]
+            if not any(t.lower() == "origin" for t in tokens):
+                tokens.append("Origin")
+            out["Vary"] = ", ".join(tokens)
     return out
 
 
@@ -212,18 +310,61 @@ async def _pump_ws(
         await dst.close()
 
 
+def _should_intercept_cors_preflight(
+    *,
+    method: str,
+    cors_enabled: bool,
+    origin: str | None,
+    allowed_origins: tuple[str, ...],
+) -> bool:
+    if method.upper() != "OPTIONS" or not cors_enabled or not origin:
+        return False
+    if not allowed_origins:
+        return True
+    try:
+        return normalize_cors_origin(origin) in allowed_origins
+    except ValueError:
+        return False
+
+
 class Forwarder:
-    """Streaming HTTP and WebSocket forwarder targeting ``127.0.0.1:<port>``."""
+    """Streaming HTTP and WebSocket forwarder targeting configured local upstreams."""
 
     def __init__(
         self,
         event_bus: TrafficEventBus,
         *,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_S,
+        record_secrets: bool = False,
+        cors_allowed_origins: tuple[str, ...] = (),
+        extra_local_tlds: Iterable[str] = (),
     ) -> None:
         self._event_bus = event_bus
         self._connect_timeout = connect_timeout
+        self._record_secrets = record_secrets
+        self._cors_allowed_origins = _safe_allow_origins_list(cors_allowed_origins)
+        self._extra_local_tlds = tuple(extra_local_tlds)
         self._session: aiohttp.ClientSession | None = None
+
+    @property
+    def record_secrets(self) -> bool:
+        """Return whether captured headers preserve unredacted authentication values."""
+        return self._record_secrets
+
+    def set_record_secrets(self, enabled: bool) -> None:
+        """Update secret-header capture policy dynamically across config reloads."""
+        self._record_secrets = enabled
+
+    def set_cors_allowed_origins(
+        self,
+        origins: Iterable[str],
+        *,
+        extra_local_tlds: Iterable[str] | None = None,
+    ) -> None:
+        """Update allowed CORS origins (and local dev TLDs) across config reloads."""
+        self._cors_allowed_origins = _safe_allow_origins_list(origins)
+        if extra_local_tlds is not None:
+            self._extra_local_tlds = tuple(extra_local_tlds)
 
     def get_session(self) -> aiohttp.ClientSession:
         """Lazily create and return the shared streaming ``aiohttp.ClientSession``."""
@@ -271,17 +412,27 @@ class Forwarder:
             )
 
         started = time.perf_counter()
-        req_tap = BodyTapBuffer()
-        resp_tap = BodyTapBuffer()
+        capture_bodies = match.log_mode == "full"
+        req_tap = BodyTapBuffer(enabled=capture_bodies)
+        resp_tap = BodyTapBuffer(enabled=capture_bodies)
         original_host = request.host or match.domain
         origin = request.headers.get("Origin")
 
-        if request.method.upper() == "OPTIONS" and match.cors and origin:
+        allow_creds = False if (source == "tunnel" and not self._cors_allowed_origins) else None
+        if _should_intercept_cors_preflight(
+            method=request.method,
+            cors_enabled=match.cors,
+            origin=origin,
+            allowed_origins=self._cors_allowed_origins,
+        ):
             cors_headers = build_downstream_headers(
                 (),
                 cors_enabled=True,
                 request_origin=origin,
                 request_headers=request.headers.get("Access-Control-Request-Headers"),
+                allowed_origins=self._cors_allowed_origins,
+                allow_credentials=allow_creds,
+                extra_local_tlds=self._extra_local_tlds,
             )
             resp = web.Response(status=204, headers=cors_headers)
             self._emit(
@@ -305,9 +456,11 @@ class Forwarder:
             host_override=host_override,
             drop_content_length=has_body,
         )
-        upstream_url = f"http://127.0.0.1:{match.port}{match.target_path}"
+        upstream_target = format_host_port(match.upstream_host, match.port)
+        upstream_url = f"http://{upstream_target}{match.target_path}"
         request_data = _stream_request_body(request, req_tap) if has_body else None
 
+        headers_sent = False
         try:
             async with self.get_session().request(
                 request.method,
@@ -321,6 +474,9 @@ class Forwarder:
                     cors_enabled=match.cors,
                     request_origin=origin,
                     request_headers=request.headers.get("Access-Control-Request-Headers"),
+                    allowed_origins=self._cors_allowed_origins,
+                    allow_credentials=allow_creds,
+                    extra_local_tlds=self._extra_local_tlds,
                 )
                 stream_resp = web.StreamResponse(
                     status=upstream_resp.status,
@@ -328,6 +484,7 @@ class Forwarder:
                     headers=downstream_headers,
                 )
                 await stream_resp.prepare(request)
+                headers_sent = True
                 async for chunk in upstream_resp.content.iter_any():
                     if chunk:
                         resp_tap.write(chunk)
@@ -346,6 +503,8 @@ class Forwarder:
                 )
                 return stream_resp
         except aiohttp.ClientError, TimeoutError, OSError:
+            if headers_sent:
+                return web.StreamResponse(status=502)
             err_resp = _upstream_down_response(request, match.port)
             self._emit(
                 request=request,
@@ -368,8 +527,9 @@ class Forwarder:
         host_override: str | None,
     ) -> web.StreamResponse:
         started = time.perf_counter()
-        req_tap = BodyTapBuffer()
-        resp_tap = BodyTapBuffer()
+        capture_bodies = match.log_mode == "full"
+        req_tap = BodyTapBuffer(enabled=capture_bodies)
+        resp_tap = BodyTapBuffer(enabled=capture_bodies)
         original_host = request.host or match.domain
         upstream_headers = build_upstream_headers(
             request.headers.items(),
@@ -381,8 +541,10 @@ class Forwarder:
         )
         raw_protocols = request.headers.get("Sec-WebSocket-Protocol", "")
         protocols = [item.strip() for item in raw_protocols.split(",") if item.strip()]
-        ws_url = f"ws://127.0.0.1:{match.port}{match.target_path}"
+        ws_url = f"ws://{format_host_port(match.upstream_host, match.port)}{match.target_path}"
 
+        upgrade_ok = False
+        ws_result: web.StreamResponse | None = None
         try:
             async with self.get_session().ws_connect(
                 ws_url,
@@ -396,6 +558,7 @@ class Forwarder:
                     autoclose=False,
                 )
                 await downstream_ws.prepare(request)
+                upgrade_ok = True
                 self._emit(
                     request=request,
                     match=match,
@@ -409,20 +572,26 @@ class Forwarder:
                 async with asyncio.TaskGroup() as group:
                     group.create_task(_pump_ws(downstream_ws, upstream_ws))
                     group.create_task(_pump_ws(upstream_ws, downstream_ws))
-                return downstream_ws
-        except aiohttp.ClientError, TimeoutError, OSError:
-            err_resp = _upstream_down_response(request, match.port)
-            self._emit(
-                request=request,
-                match=match,
-                source=source,
-                status=502,
-                started=started,
-                resp_headers=tuple(err_resp.headers.items()),
-                req_tap=req_tap,
-                resp_tap=resp_tap,
-            )
-            return err_resp
+                ws_result = downstream_ws
+        except* aiohttp.ClientError, TimeoutError, OSError:
+            pass
+
+        if ws_result is not None:
+            return ws_result
+        if upgrade_ok:
+            return web.StreamResponse(status=101)
+        err_resp = _upstream_down_response(request, match.port)
+        self._emit(
+            request=request,
+            match=match,
+            source=source,
+            status=502,
+            started=started,
+            resp_headers=tuple(err_resp.headers.items()),
+            req_tap=req_tap,
+            resp_tap=resp_tap,
+        )
+        return err_resp
 
     def _emit(
         self,
@@ -436,8 +605,18 @@ class Forwarder:
         req_tap: BodyTapBuffer,
         resp_tap: BodyTapBuffer,
     ) -> None:
-        req_preview, req_truncated = req_tap.snapshot()
-        resp_preview, resp_truncated = resp_tap.snapshot()
+        if match.log_mode == "off":
+            return
+        prepared = prepare_exchange_capture(
+            log_mode=match.log_mode,
+            req_headers=tuple(request.headers.items()),
+            resp_headers=resp_headers,
+            req_tap=req_tap,
+            resp_tap=resp_tap,
+            record_secrets=self._record_secrets,
+        )
+        if prepared is None:
+            return
         duration_ms = (time.perf_counter() - started) * 1000.0
         self._event_bus.emit_exchange(
             source=source,
@@ -447,11 +626,11 @@ class Forwarder:
             target_port=match.port,
             status=status,
             duration_ms=duration_ms,
-            req_headers=tuple(request.headers.items()),
-            resp_headers=resp_headers,
-            req_body_preview=req_preview,
-            resp_body_preview=resp_preview,
-            req_body_truncated=req_truncated,
-            resp_body_truncated=resp_truncated,
+            req_headers=prepared.req_headers,
+            resp_headers=prepared.resp_headers,
+            req_body_preview=prepared.req_body_preview,
+            resp_body_preview=prepared.resp_body_preview,
+            req_body_truncated=prepared.req_body_truncated,
+            resp_body_truncated=prepared.resp_body_truncated,
             log_mode=match.log_mode,
         )

@@ -439,3 +439,195 @@ async def test_forwarder_bridges_bidirectional_websocket() -> None:
             assert ev.path == "/ws"
         finally:
             await forwarder.close()
+
+
+async def test_forwarder_respects_log_mode_redacts_secrets_and_restricts_external_cors() -> None:
+    async def upstream_handler(_request: web.Request) -> web.Response:
+        return web.Response(
+            text="secret-body-data",
+            headers={"Set-Cookie": "session=top-secret-cookie"},
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_route("*", "/{tail:.*}", upstream_handler)
+
+    async with _run_app(upstream_app) as upstream_port:
+        router = Router.from_project(
+            ProjectConfig(
+                services=[
+                    ServiceConfig(domain="min.test", port=upstream_port, log_mode="minimal"),
+                    ServiceConfig(domain="off.test", port=upstream_port, log_mode="off"),
+                    ServiceConfig(
+                        domain="full.test", port=upstream_port, log_mode="full", cors=True
+                    ),
+                ]
+            )
+        )
+        bus = TrafficEventBus()
+        q = bus.subscribe()
+        forwarder = Forwarder(bus)
+
+        async def proxy_entry(request: web.Request) -> web.StreamResponse:
+            match = router.match(request.host, request.raw_path)
+            assert match is not None
+            return await forwarder.handle_request(request, match)
+
+        proxy_app = web.Application(client_max_size=0)
+        proxy_app.router.add_route("*", "/{tail:.*}", proxy_entry)
+
+        try:
+            async with (
+                _run_app(proxy_app) as proxy_port,
+                aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as client,
+            ):
+                # 1. log_mode='off' emits nothing onto TrafficEventBus
+                async with client.post(
+                    f"http://127.0.0.1:{proxy_port}/secret",
+                    headers={"Host": "off.test", "Authorization": "Bearer raw-off"},
+                    data=b"payload-off",
+                ) as r_off:
+                    assert r_off.status == 200
+                assert q.empty()
+
+                # 2. log_mode='minimal' suppresses headers & body capture
+                async with client.post(
+                    f"http://127.0.0.1:{proxy_port}/min",
+                    headers={"Host": "min.test", "Authorization": "Bearer raw-min"},
+                    data=b"payload-min",
+                ) as r_min:
+                    assert r_min.status == 200
+                ev_min = q.get_nowait()
+                assert ev_min.log_mode == "minimal"
+                assert ev_min.req_headers == ()
+                assert ev_min.resp_headers == ()
+                assert ev_min.req_body_preview == b""
+                assert ev_min.resp_body_preview == b""
+
+                # 3. log_mode='full' redacts secret headers & blocks external cred CORS
+                async with client.get(
+                    f"http://127.0.0.1:{proxy_port}/full",
+                    headers={
+                        "Host": "full.test",
+                        "Authorization": "Bearer raw-secret",
+                        "Origin": "https://evil.example",
+                    },
+                ) as r_full:
+                    assert r_full.status == 200
+                    assert r_full.headers.get("Access-Control-Allow-Origin") == "*"
+                    assert "Access-Control-Allow-Credentials" not in r_full.headers
+                ev_full = q.get_nowait()
+                assert dict(ev_full.req_headers).get("Authorization") == "[REDACTED]"
+                assert dict(ev_full.resp_headers).get("Set-Cookie") == "[REDACTED]"
+        finally:
+            await forwarder.close()
+
+
+async def test_forwarder_cors_origin_normalization_vary_merge_and_record_secrets() -> None:
+    from devdoor.proxy.forwarder import is_local_dev_origin, normalize_cors_origin
+
+    assert normalize_cors_origin("HTTPS://App.Example.COM/") == "https://app.example.com"
+    for bad_origin in (
+        "",
+        "   ",
+        "*",
+        "null",
+        "https://app.example.com/path",
+        "https://user@app.example.com",
+        "https://app.example.com?q=1",
+        "https://app.example.com#frag",
+        "https://app.example.com\n",
+    ):
+        with pytest.raises(ValueError):
+            normalize_cors_origin(bad_origin)
+
+    assert is_local_dev_origin("http://127.0.0.1:5173") is True
+    assert is_local_dev_origin("http://[::1]:3000") is True
+    assert is_local_dev_origin("https://app.test") is True
+    for bad_local in (
+        "https://user@app.test",
+        "https://app.test/x",
+        "https://evil.example",
+        "http://[::1]/x",
+        "https://app.test\\evil",
+    ):
+        assert is_local_dev_origin(bad_local) is False
+
+    async def upstream_handler(_request: web.Request) -> web.Response:
+        return web.Response(
+            text="cors-ok",
+            headers={
+                "Vary": "Accept-Encoding",
+                "Set-Cookie": "sid=plain-cookie",
+            },
+        )
+
+    upstream_app = web.Application()
+    upstream_app.router.add_route("*", "/{tail:.*}", upstream_handler)
+
+    async with _run_app(upstream_app) as upstream_port:
+        router = Router.from_project(
+            ProjectConfig(
+                services=[ServiceConfig(domain="api.test", port=upstream_port, cors=True)]
+            )
+        )
+        bus = TrafficEventBus()
+        q = bus.subscribe()
+        forwarder = Forwarder(
+            bus,
+            cors_allowed_origins=("https://app.example.com",),
+        )
+
+        async def proxy_entry(request: web.Request) -> web.StreamResponse:
+            match = router.match(request.host, request.raw_path)
+            assert match is not None
+            return await forwarder.handle_request(request, match, source="tunnel")
+
+        proxy_app = web.Application(client_max_size=0)
+        proxy_app.router.add_route("*", "/{tail:.*}", proxy_entry)
+
+        try:
+            async with (
+                _run_app(proxy_app) as proxy_port,
+                aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as client,
+            ):
+                # Allowed origin gets merged Vary header & credentialed CORS
+                async with client.get(
+                    f"http://127.0.0.1:{proxy_port}/data",
+                    headers={
+                        "Host": "api.test",
+                        "Origin": "https://app.example.com",
+                        "Authorization": "Bearer secret-tok",
+                    },
+                ) as allowed_resp:
+                    assert allowed_resp.status == 200
+                    assert (
+                        allowed_resp.headers.get("Access-Control-Allow-Origin")
+                        == "https://app.example.com"
+                    )
+                    assert allowed_resp.headers.get("Access-Control-Allow-Credentials") == "true"
+                    vary = allowed_resp.headers.get("Vary", "")
+                    assert "Accept-Encoding" in vary and "Origin" in vary
+
+                ev1 = q.get_nowait()
+                assert dict(ev1.req_headers).get("Authorization") == "[REDACTED]"
+
+                # Dynamic toggle via set_record_secrets(True)
+                forwarder.set_record_secrets(True)
+                assert forwarder.record_secrets is True
+                async with client.get(
+                    f"http://127.0.0.1:{proxy_port}/data",
+                    headers={
+                        "Host": "api.test",
+                        "Origin": "https://evil.example",
+                        "Authorization": "Bearer revealed-tok",
+                    },
+                ) as disallowed_resp:
+                    assert disallowed_resp.status == 200
+                    assert "Access-Control-Allow-Origin" not in disallowed_resp.headers
+                    assert "Access-Control-Allow-Credentials" not in disallowed_resp.headers
+
+                ev2 = q.get_nowait()
+                assert dict(ev2.req_headers).get("Authorization") == "Bearer revealed-tok"
+                assert dict(ev2.resp_headers).get("Set-Cookie") == "sid=plain-cookie"
+        finally:
+            await forwarder.close()
