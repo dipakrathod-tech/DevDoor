@@ -115,6 +115,8 @@ class InspectorStore:
         self._max_exchanges = max(1, max_exchanges)
         self._db: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+        self._writes_since_prune = 0
+        self._prune_interval = 1 if self._max_exchanges < 100 else 25
 
     async def __aenter__(self) -> Self:
         await self.open()
@@ -125,27 +127,55 @@ class InspectorStore:
 
     async def open(self) -> None:
         """Open ``inspector.db`` in WAL mode with ``0600`` POSIX permissions."""
-        if self._db is not None:
-            return
-        self._paths.home.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32":
-            os.chmod(self._paths.home, 0o700)
+        async with self._write_lock:
+            if self._db is not None:
+                return
+            self._paths.home.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                os.chmod(self._paths.home, 0o700)
 
-        db = await aiosqlite.connect(str(self._paths.inspector_db))
-        await db.execute("PRAGMA journal_mode=WAL;")
-        await db.execute("PRAGMA synchronous=NORMAL;")
-        await db.execute("PRAGMA busy_timeout=3000;")
-        await db.executescript(_SCHEMA_SQL)
-        await db.commit()
-        if sys.platform != "win32" and self._paths.inspector_db.exists():
-            os.chmod(self._paths.inspector_db, 0o600)
-        self._db = db
+            db = await aiosqlite.connect(str(self._paths.inspector_db))
+            try:
+                await db.execute("PRAGMA journal_mode=WAL;")
+                await db.execute("PRAGMA synchronous=NORMAL;")
+                await db.execute("PRAGMA busy_timeout=3000;")
+                await db.executescript(_SCHEMA_SQL)
+                await db.commit()
+                if sys.platform != "win32" and self._paths.inspector_db.exists():
+                    os.chmod(self._paths.inspector_db, 0o600)
+            except BaseException:
+                await db.close()
+                raise
+            self._db = db
+
+    async def _prune_locked(self, db: aiosqlite.Connection) -> None:
+        await db.execute(
+            """
+            DELETE FROM exchanges WHERE id IN (
+                SELECT id FROM exchanges
+                ORDER BY created_at_ms DESC, id DESC
+                LIMIT -1 OFFSET ?
+            )
+            """,
+            (self._max_exchanges,),
+        )
 
     async def close(self) -> None:
-        """Close the SQLite connection."""
-        if self._db is not None:
-            await self._db.close()
-            self._db = None
+        """Flush any deferred pruning and close the SQLite connection."""
+        async with self._write_lock:
+            db = self._db
+            if db is None:
+                return
+            try:
+                if self._writes_since_prune > 0:
+                    await self._prune_locked(db)
+                    await db.commit()
+                    self._writes_since_prune = 0
+            finally:
+                with contextlib.suppress(aiosqlite.Error, OSError):
+                    await db.close()
+                self._db = None
+                self._writes_since_prune = 0
 
     def _require_db(self) -> aiosqlite.Connection:
         if self._db is None:
@@ -166,46 +196,47 @@ class InspectorStore:
         resp_blob = exchange.resp_body_preview[:MAX_BODY_CAPTURE_BYTES]
 
         async with self._write_lock:
-            await db.execute(
-                """
-                INSERT OR REPLACE INTO exchanges (
-                    id, created_at_ms, source, host, method, path, target_port,
-                    status, duration_ms, req_headers_json, resp_headers_json,
-                    req_body, resp_body, req_body_truncated, resp_body_truncated,
-                    log_mode, replayed_from_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    exchange.id,
-                    exchange.created_at_ms,
-                    exchange.source,
-                    exchange.host,
-                    exchange.method,
-                    exchange.path,
-                    exchange.target_port,
-                    exchange.status,
-                    exchange.duration_ms,
-                    _encode_headers_json(exchange.req_headers),
-                    _encode_headers_json(exchange.resp_headers),
-                    req_blob,
-                    resp_blob,
-                    1 if exchange.req_body_truncated else 0,
-                    1 if exchange.resp_body_truncated else 0,
-                    exchange.log_mode,
-                    exchange.replayed_from_id,
-                ),
-            )
-            await db.execute(
-                """
-                DELETE FROM exchanges WHERE id IN (
-                    SELECT id FROM exchanges
-                    ORDER BY created_at_ms DESC, id DESC
-                    LIMIT -1 OFFSET ?
+            db = self._require_db()
+            try:
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO exchanges (
+                        id, created_at_ms, source, host, method, path, target_port,
+                        status, duration_ms, req_headers_json, resp_headers_json,
+                        req_body, resp_body, req_body_truncated, resp_body_truncated,
+                        log_mode, replayed_from_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        exchange.id,
+                        exchange.created_at_ms,
+                        exchange.source,
+                        exchange.host,
+                        exchange.method,
+                        exchange.path,
+                        exchange.target_port,
+                        exchange.status,
+                        exchange.duration_ms,
+                        _encode_headers_json(exchange.req_headers),
+                        _encode_headers_json(exchange.resp_headers),
+                        req_blob,
+                        resp_blob,
+                        1 if exchange.req_body_truncated else 0,
+                        1 if exchange.resp_body_truncated else 0,
+                        exchange.log_mode,
+                        exchange.replayed_from_id,
+                    ),
                 )
-                """,
-                (self._max_exchanges,),
-            )
-            await db.commit()
+                pending_writes = self._writes_since_prune + 1
+                did_prune = pending_writes >= self._prune_interval
+                if did_prune:
+                    await self._prune_locked(db)
+                await db.commit()
+                self._writes_since_prune = 0 if did_prune else pending_writes
+            except BaseException:
+                with contextlib.suppress(aiosqlite.Error, ValueError):
+                    await db.rollback()
+                raise
 
     async def list_exchanges(
         self,
@@ -248,10 +279,11 @@ class InspectorStore:
 
     async def clear_exchanges(self) -> int:
         """Delete all stored exchanges and return deleted row count."""
-        db = self._require_db()
         async with self._write_lock:
+            db = self._require_db()
             cursor = await db.execute("DELETE FROM exchanges")
             await db.commit()
+            self._writes_since_prune = 0
             return int(cursor.rowcount)
 
     def start_bus_writer(self, event_bus: TrafficEventBus) -> Callable[[], Awaitable[None]]:
@@ -259,26 +291,33 @@ class InspectorStore:
         queue = event_bus.subscribe()
         stop_event = asyncio.Event()
 
+        async def _persist_safe(item: CapturedExchange) -> None:
+            if item.log_mode == "off":
+                return
+            with contextlib.suppress(aiosqlite.Error, OSError, RuntimeError):
+                await self.save_exchange(item)
+
         async def _worker() -> None:
             try:
                 while not stop_event.is_set() or not queue.empty():
                     if not queue.empty():
-                        item = queue.get_nowait()
-                        await self.save_exchange(item)
+                        await _persist_safe(queue.get_nowait())
                         continue
                     get_task = asyncio.create_task(queue.get())
                     stop_task = asyncio.create_task(stop_event.wait())
-                    done, _ = await asyncio.wait(
-                        {get_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for pending in (get_task, stop_task):
-                        if not pending.done():
-                            pending.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await pending
+                    try:
+                        done, _ = await asyncio.wait(
+                            {get_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for pending in (get_task, stop_task):
+                            if not pending.done():
+                                pending.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await pending
                     if get_task in done and not get_task.cancelled():
-                        await self.save_exchange(get_task.result())
+                        await _persist_safe(get_task.result())
             finally:
                 event_bus.unsubscribe(queue)
 

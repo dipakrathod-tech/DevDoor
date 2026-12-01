@@ -12,9 +12,10 @@ from typer.testing import CliRunner
 
 from devdoor.cli.app import app
 from devdoor.cli.inspector import follow_logs
-from devdoor.core.config import resolve_paths
+from devdoor.core.config import ProjectConfig, ServiceConfig, resolve_paths
 from devdoor.core.engine import DevDoorEngine
 from devdoor.core.events import CapturedExchange, TrafficEventBus
+from devdoor.core.router import Router
 from devdoor.inspector.curl import build_curl_command
 from devdoor.inspector.daemon_hook import create_inspector_control_extender
 from devdoor.inspector.replay import ReplayService
@@ -283,3 +284,234 @@ def test_cli_logs_validation_filtering_and_flush(
     out_flush = runner.invoke(app, ["logs", "--flush", "--yes"])
     assert out_flush.exit_code == 0
     assert "No logs" in runner.invoke(app, ["logs"]).output
+
+
+async def test_replay_control_validates_inputs_ports_and_store_batch_prunes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "sec-ctrl-home"))
+    paths = resolve_paths()
+    bus = TrafficEventBus()
+    router = Router.from_project(
+        ProjectConfig(services=[ServiceConfig(domain="ctrl.test", port=3000)])
+    )
+    forwarder = Forwarder(bus)
+    async with InspectorStore(paths=paths) as store:
+        stop_writer = store.start_bus_writer(bus)
+        replay = ReplayService(store=store, forwarder=forwarder, event_bus=bus)
+        extender = create_inspector_control_extender(store, replay)
+        engine = DevDoorEngine(
+            paths=paths,
+            router=router,
+            event_bus=bus,
+            forwarder=forwarder,
+            control_app_extender=extender,
+        )
+        state = await engine.start()
+        try:
+            ex = bus.emit_exchange(
+                source="local",
+                host="ctrl.test",
+                method="POST",
+                path="/hook",
+                target_port=3000,
+                status=200,
+                duration_ms=1.0,
+                req_body_preview=b"ok",
+            )
+            await asyncio.sleep(0.08)
+            ctrl_port = int(state.control_url.rsplit(":", 1)[1])
+            headers = {"Authorization": f"Bearer {state.token}"}
+
+            async with aiohttp.ClientSession() as client:
+                # 1. Legitimate Vite virtual path /@vite/client must be allowed
+                async def _vite_ok(_r: web.Request) -> web.Response:
+                    return web.Response(text="export const hmr = true;")
+
+                vite_up_app = web.Application()
+                vite_up_app.router.add_route("*", "/@vite/client", _vite_ok)
+                async with (
+                    _run_upstream(vite_up_app) as vite_port,
+                    client.post(
+                        f"{state.control_url}/_control/replay/{ex.id}",
+                        headers=headers,
+                        json={"target_port": vite_port, "path": "/@vite/client"},
+                    ) as vite_resp,
+                ):
+                    assert vite_resp.status == 200
+                    vite_json = await vite_resp.json()
+                    assert vite_json["status"] == 200
+
+                # 2. Malformed, conflicting, non-UTF-8, and SSRF paths return 400
+                for payload in (
+                    {"body_b64": "not-valid-base64!@#"},
+                    {"body": "hi", "body_b64": "aGk="},
+                    {"headers": [["Valid", "ok"], "not-a-pair"]},
+                    {"headers": [["Bad Header", "val"]]},
+                    {"target_port": 70000},
+                    {"target_port": 0},
+                    {"target_port": ctrl_port},
+                    {"path": "@evil.example/steal"},
+                    {"path": "//evil.example/steal"},
+                    {"path": "/bad#frag"},
+                    {"path": "/bad\tpath"},
+                    {"path": "/bad\r\nInjected: 1"},
+                ):
+                    async with client.post(
+                        f"{state.control_url}/_control/replay/{ex.id}",
+                        headers=headers,
+                        json=payload,
+                    ) as bad_resp:
+                        assert bad_resp.status == 400, (
+                            f"Expected 400 for {payload}, got {bad_resp.status}"
+                        )
+
+                async with client.post(
+                    f"{state.control_url}/_control/replay/{ex.id}",
+                    headers=headers,
+                    data=b"\xff\xfe\xfd",
+                ) as bad_utf8:
+                    assert bad_utf8.status == 400
+                    assert (await bad_utf8.json())["error"] == "invalid_encoding"
+        finally:
+            await stop_writer()
+            await engine.stop()
+            await forwarder.close()
+
+    # Batch pruning cuts write amplification (>=100 max_exchanges) and prunes cleanly on close
+    batch_paths = resolve_paths(tmp_path / "batch-home")
+    async with InspectorStore(paths=batch_paths, max_exchanges=100) as store:
+        for i in range(110):
+            await store.save_exchange(
+                bus.emit_exchange(
+                    source="local",
+                    host="b.test",
+                    method="GET",
+                    path=f"/p/{i}",
+                    target_port=3000,
+                    status=200,
+                    duration_ms=1.0,
+                )
+            )
+    async with InspectorStore(paths=batch_paths, max_exchanges=100) as verify_store:
+        assert len(await verify_store.list_exchanges(limit=500)) == 100
+
+
+async def test_replay_service_log_modes_redaction_and_store_writer_resilience(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from devdoor.inspector.replay import ReplayValidationError
+
+    async def up_handler(request: web.Request) -> web.Response:
+        return web.Response(
+            text="secret-payload",
+            headers={"Set-Cookie": "sid=top-secret"},
+        )
+
+    up_app = web.Application()
+    up_app.router.add_route("*", "/{tail:.*}", up_handler)
+
+    paths = resolve_paths(tmp_path / "replay-modes-home")
+    bus = TrafficEventBus()
+    forwarder = Forwarder(bus)
+    async with _run_upstream(up_app) as up_port, InspectorStore(paths=paths) as store:
+        seed = bus.emit_exchange(
+            source="local",
+            host="app.test",
+            method="POST",
+            path="/hook",
+            target_port=up_port,
+            status=200,
+            duration_ms=1.0,
+            req_headers=(("Authorization", "Bearer seeded-secret"), ("Content-Type", "text/plain")),
+            req_body_preview=b"hello",
+        )
+        await store.save_exchange(seed)
+
+        # off route does not emit or store replay
+        off_router = Router.from_project(
+            ProjectConfig(services=[ServiceConfig(domain="app.test", port=up_port, log_mode="off")])
+        )
+        off_svc = ReplayService(store=store, forwarder=forwarder, event_bus=bus, router=off_router)
+        off_child = await off_svc.replay(seed.id)
+        assert off_child.log_mode == "off"
+        assert await store.get_exchange(off_child.id) is None
+
+        # minimal route strips headers & bodies on replay
+        min_router = Router.from_project(
+            ProjectConfig(
+                services=[ServiceConfig(domain="app.test", port=up_port, log_mode="minimal")]
+            )
+        )
+        min_svc = ReplayService(store=store, forwarder=forwarder, event_bus=bus, router=min_router)
+        min_child = await min_svc.replay(seed.id)
+        assert min_child.log_mode == "minimal"
+        assert min_child.req_headers == ()
+        assert min_child.resp_headers == ()
+        assert min_child.req_body_preview == b""
+
+        # full route redacts secret headers by default and rejects internal ports
+        full_router = Router.from_project(
+            ProjectConfig(
+                services=[ServiceConfig(domain="app.test", port=up_port, log_mode="full")]
+            )
+        )
+        full_svc = ReplayService(
+            store=store,
+            forwarder=forwarder,
+            event_bus=bus,
+            router=full_router,
+            blocked_ports=(up_port,),
+        )
+        with pytest.raises(ReplayValidationError):
+            await full_svc.replay(seed.id)
+
+        unblocked_svc = ReplayService(
+            store=store,
+            forwarder=forwarder,
+            event_bus=bus,
+            router=full_router,
+        )
+        full_child = await unblocked_svc.replay(seed.id)
+        assert dict(full_child.req_headers).get("Authorization") == "[REDACTED]"
+        assert dict(full_child.resp_headers).get("Set-Cookie") == "[REDACTED]"
+
+        # start_bus_writer survives one simulated write failure without stopping
+        orig_save = store.save_exchange
+        failed_once = False
+
+        async def flaky_save(exchange: CapturedExchange) -> None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise OSError("disk hiccup")
+            await orig_save(exchange)
+
+        monkeypatch.setattr(store, "save_exchange", flaky_save)
+        stop_writer = store.start_bus_writer(bus)
+        try:
+            bus.emit_exchange(
+                source="local",
+                host="app.test",
+                method="GET",
+                path="/drop-once",
+                target_port=up_port,
+                status=200,
+                duration_ms=1.0,
+            )
+            surviving = bus.emit_exchange(
+                source="local",
+                host="app.test",
+                method="GET",
+                path="/survived",
+                target_port=up_port,
+                status=200,
+                duration_ms=1.0,
+            )
+            await asyncio.sleep(0.08)
+            assert await store.get_exchange(surviving.id) is not None
+        finally:
+            await stop_writer()
+            await forwarder.close()
