@@ -28,12 +28,11 @@ share --port 3000 → https://brisk-otter.devdoor.dev  (streaming SSE + WebSocke
 
 ## Installation
 
-> **Note:** Not yet published on PyPI—install directly from GitHub or a local source clone.
-
 Requires **Python 3.15+** and [`uv`](https://docs.astral.sh/uv/) (or `pipx`):
 
 ```bash
-uv tool install git+https://github.com/dipakrathod-tech/DevDoor.git
+uv tool install devdoor
+# or: pipx install devdoor
 ```
 
 Or run from a source checkout:
@@ -195,6 +194,16 @@ If you already removed the CLI binary before resetting:
 - **macOS:** Remove `# devdoor` lines from `/etc/hosts`, remove `com.devdoor` anchor lines from `/etc/pf.conf`, delete `/etc/pf.anchors/com.devdoor`, run `sudo pfctl -a com.devdoor -F all && sudo pfctl -vnf /etc/pf.conf && sudo pfctl -f /etc/pf.conf`, and run `sudo security delete-certificate -t -c "DevDoor Root CA" /Library/Keychains/System.keychain`.
 - **Linux:** Remove `# devdoor` lines from `/etc/hosts`, delete `/usr/local/share/ca-certificates/devdoor.crt` (or `/etc/pki/ca-trust/source/anchors/devdoor.crt`) and refresh trust (`sudo update-ca-certificates --fresh` or `sudo update-ca-trust extract`), and delete only the `DEVDOOR` `iptables -t nat` chain or `ip devdoor` `nft` table.
 - **Windows:** Run `certutil -user -delstore Root "DevDoor Root CA"`, remove `# devdoor` lines from `%SystemRoot%\System32\drivers\etc\hosts`, and delete DevDoor `netsh interface portproxy` rules (`connectport=10080` / `10443`) if elevated `.test` mode was used.
+
+## Documentation
+
+Browse the full client documentation index in [docs/README.md](docs/README.md):
+
+- [Configuration & CLI Reference](docs/configuration-and-cli.md) — Environment variables, `~/.devdoor` state layout, `devdoor config` keys, `devdoor.yaml` schema, CLI flags, and TUI keybindings
+- [How-To Guides](docs/guides.md) — Multi-service setups, CORS recipes, password-protected webhooks, targeting custom relays, and request replay workflows
+- [Architecture](docs/architecture.md) — Client module boundaries, daemon/tunnel traffic flows, wire framing, and privacy design
+- [Troubleshooting & Recovery](docs/troubleshooting.md) — `devdoor doctor` diagnostics, browser/OS trust notes, firewall/port conflicts, and safe reset / manual cleanup
+- [Architecture Decision Records (ADRs)](docs/decisions/) — Client design decisions (`ADR-001`–`ADR-006`)
 
 ## Contributing
 

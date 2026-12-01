@@ -5,6 +5,15 @@ All notable changes to DevDoor are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Client Tier 2 documentation under `docs/` (`README.md`, `configuration-and-cli.md`, `guides.md`, `architecture.md`, `troubleshooting.md`) and strictly client-scoped Architecture Decision Records (`ADR-001`–`ADR-006`), separating server-side relay docs/ADRs into `devdoor-relay` and keeping `docs/ideas/` ignored.
+- Community `SUPPORT.md` guide for diagnostics, bug reports, and private security escalation.
+
+### Changed
+- Updated `README.md` installation commands for PyPI (`uv tool install devdoor` / `pipx install devdoor`), linked client `docs/` resources, and updated `SECURITY.md` supported versions to `0.2.x`.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
