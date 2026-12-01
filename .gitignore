@@ -12,7 +12,7 @@ wheels/
 # Agents & local planning docs
 .agents
 AGENTS.md
-docs/
+docs/ideas/
 spec/
 tasks/
 skills-lock.json
