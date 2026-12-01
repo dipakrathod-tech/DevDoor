@@ -18,6 +18,7 @@ from devdoor.cli.local import (
     doctor_command,
     down_command,
     list_command,
+    reset_command,
     start_command,
     stop_command,
     uninstall_command,
@@ -38,6 +39,7 @@ app.command("down")(down_command)
 app.command("list")(list_command)
 app.command("ls")(list_command)
 app.command("doctor")(doctor_command)
+app.command("reset")(reset_command)
 app.command("uninstall")(uninstall_command)
 app.command("login")(login_command)
 app.command("logout")(logout_command)
