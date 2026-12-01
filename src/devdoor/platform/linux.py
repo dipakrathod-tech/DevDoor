@@ -13,6 +13,7 @@ from devdoor.platform.base import (
     default_command_runner,
     remove_system_file,
     run_checked,
+    validate_port_pair,
     write_system_text,
 )
 
@@ -90,10 +91,18 @@ class LinuxAdapter(PosixHostsMixin):
     def untrust_ca(self, cert_path: str) -> None:
         del cert_path
         anchor_dir, _, refresh_cmd = self._detect_ca_store()
-        remove_system_file(anchor_dir / "devdoor.crt", runner=self._runner)
-        self._runner(("sudo", *refresh_cmd), None)
+        cert_file = anchor_dir / "devdoor.crt"
+        if not cert_file.exists():
+            return
+        remove_system_file(cert_file, runner=self._runner)
+        run_checked(
+            self._runner,
+            ("sudo", *refresh_cmd),
+            error_prefix="Failed to refresh Linux CA trust store",
+        )
 
     def enable_port_forwarding(self, http_port: int, https_port: int) -> None:
+        validate_port_pair(http_port, https_port)
         if self._which("iptables") is not None:
             self._runner(("sudo", "iptables", "-t", "nat", "-N", IPTABLES_CHAIN), None)
             run_checked(self._runner, ("sudo", "iptables", "-t", "nat", "-F", IPTABLES_CHAIN))
@@ -157,17 +166,21 @@ class LinuxAdapter(PosixHostsMixin):
                 )
                 if exists.returncode != 0:
                     break
-                del_res = self._runner(
+                run_checked(
+                    self._runner,
                     ("sudo", "iptables", "-t", "nat", "-D", "OUTPUT", *_OUTPUT_JUMP_SPEC),
-                    None,
+                    error_prefix="Failed to remove DevDoor iptables jump rule",
                 )
-                if del_res.returncode != 0:
-                    break
             self._runner(("sudo", "iptables", "-t", "nat", "-F", IPTABLES_CHAIN), None)
             self._runner(("sudo", "iptables", "-t", "nat", "-X", IPTABLES_CHAIN), None)
-            return
         if self._which("nft") is not None:
-            self._runner(("sudo", "nft", "delete", "table", "ip", "devdoor"), None)
+            has_table = self._runner(("sudo", "nft", "list", "table", "ip", "devdoor"), None)
+            if has_table.returncode == 0:
+                run_checked(
+                    self._runner,
+                    ("sudo", "nft", "delete", "table", "ip", "devdoor"),
+                    error_prefix="Failed to remove DevDoor nftables table",
+                )
 
     def is_port_forwarding_active(self) -> bool:
         if self._which("iptables") is not None:

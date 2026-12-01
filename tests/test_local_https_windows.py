@@ -4,6 +4,8 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 from devdoor.platform import get_platform_adapter
 from devdoor.platform.windows import WindowsAdapter
 
@@ -119,3 +121,42 @@ def test_windows_adapter_elevated_dot_test_mode_and_factory(tmp_path: Path) -> N
         == ".localhost"
     )
     assert get_platform_adapter(platform_name="win32", elevated_windows=True).default_tld == ".test"
+
+    from devdoor.platform.base import PlatformAdapterError
+
+    with pytest.raises(PlatformAdapterError):
+        adapter.enable_port_forwarding(True, 10443)
+    with pytest.raises(PlatformAdapterError):
+        adapter.enable_port_forwarding(10080, 10080)
+
+
+def test_windows_adapter_spares_unrelated_portproxy_and_skips_absent_ca() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def _foreign_portproxy_runner(
+        cmd: Sequence[str], _stdin: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = tuple(cmd)
+        calls.append(args)
+        if args[:3] == ("certutil", "-verifystore", "Root"):
+            return subprocess.CompletedProcess(args, 1, "", "")
+        if args[:4] == ("netsh", "interface", "portproxy", "show"):
+            # Port 80 belongs to another tool (9000); only 443 points to DevDoor (10443)
+            out = (
+                "Listen on ipv4:             Connect to ipv4:\n"
+                "127.0.0.1       80          127.0.0.1       9000\n"
+                "127.0.0.1       443         127.0.0.1       10443\n"
+            )
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    adapter = WindowsAdapter(runner=_foreign_portproxy_runner, elevated=True)
+    assert adapter.has_port_forwarding_config() is True
+    assert adapter.is_port_forwarding_active() is False
+    adapter.disable_port_forwarding()
+    assert not any("listenport=80" in c for c in calls if "delete" in c)
+    assert any("listenport=443" in c for c in calls if "delete" in c)
+
+    calls.clear()
+    adapter.untrust_ca("C:\\missing\\rootCA.pem")
+    assert not any("-delstore" in c for c in calls)
