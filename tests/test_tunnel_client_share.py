@@ -253,3 +253,202 @@ async def test_share_end_to_end_multi_route_and_preserve_host(
         assert await _drive_once(preserve_host=True) == [200, 200]
         assert seen_front_hosts[1][1] == "share-demo.devdoor.dev"
         assert seen_api_hosts[1][1] == "share-demo.devdoor.dev"
+
+
+async def test_share_password_env_stdin_safe_cors_and_privacy_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "share-sec-home"))
+    save_credentials(
+        AuthCredentials(
+            token="dd_share_tok",
+            name="Share User",
+            email="share@example.com",
+            relay_url="https://relay.devdoor.dev",
+        ),
+        paths=resolve_paths(),
+    )
+
+    seen_password: list[str] = []
+    seen_cors_headers: list[tuple[str | None, str | None]] = []
+
+    async def upstream(request: web.Request) -> web.Response:
+        return web.Response(
+            text="secret-resp",
+            headers={"Set-Cookie": "sid=super-secret", "Content-Type": "text/plain"},
+        )
+
+    up_app = web.Application()
+    up_app.router.add_route("*", "/{tail:.*}", upstream)
+
+    async with _run_app(up_app) as up_port:
+        stop_event = asyncio.Event()
+
+        async def mock_relay_ws(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            reg = decode_registration_request(await ws.receive_str())
+            seen_password.append(reg.password)
+            await ws.send_str(
+                encode_registration_response(
+                    RegistrationResponse(ok=True, url="https://sec.devdoor.dev", subdomain="sec")
+                )
+            )
+            await ws.send_bytes(
+                encode_frame(
+                    encode_stream_open_request(
+                        1,
+                        StreamOpenRequest(
+                            kind="http",
+                            method="GET",
+                            raw_path="/check",
+                            headers=(
+                                ("Host", "sec.devdoor.dev"),
+                                ("Origin", "https://evil.example"),
+                                ("Authorization", "Bearer top-secret"),
+                            ),
+                        ),
+                    )
+                )
+            )
+            await ws.send_bytes(encode_frame(BinaryFrame(stream_id=1, frame_type=FrameType.END)))
+            while True:
+                msg = await ws.receive()
+                if msg.type != aiohttp.WSMsgType.BINARY:
+                    break
+                fr = decode_frame(msg.data)
+                if fr.frame_type == FrameType.STREAM_OPEN:
+                    resp = decode_stream_open(fr)
+                    assert isinstance(resp, StreamOpenResponse)
+                    hdr_map = {k.lower(): v for k, v in resp.headers}
+                    seen_cors_headers.append(
+                        (
+                            hdr_map.get("access-control-allow-origin"),
+                            hdr_map.get("access-control-allow-credentials"),
+                        )
+                    )
+                elif fr.frame_type == FrameType.END:
+                    break
+            stop_event.set()
+            await ws.close()
+            return ws
+
+        relay_app = web.Application()
+        relay_app.router.add_get("/ws/tunnel", mock_relay_ws)
+        async with _run_app(relay_app) as relay_port:
+            monkeypatch.setenv("DEVDOOR_SHARE_PASSWORD", "env-pass-42")
+            target = resolve_share_target(port=up_port)
+            from devdoor.cli.share import ShareTarget
+            from devdoor.core.config import ProjectConfig, ServiceConfig
+            from devdoor.core.events import TrafficEventBus
+            from devdoor.core.router import Router
+
+            cors_svc = ServiceConfig(domain=target.service.domain, port=up_port, cors=True)
+            cors_target = ShareTarget(
+                service=cors_svc,
+                router=Router.from_project(ProjectConfig(cors=True, services=[cors_svc])),
+                log_mode="full",
+            )
+            captured_lines: list[str] = []
+            bus = TrafficEventBus()
+            q = bus.subscribe()
+            await run_share(
+                target=cors_target,
+                relay_url=f"http://127.0.0.1:{relay_port}",
+                token="dd_share_tok",
+                password=None,
+                stop_event=stop_event,
+                output_fn=captured_lines.append,
+                event_bus=bus,
+            )
+            ev = q.get_nowait()
+            req_hdrs = dict(ev.req_headers)
+            assert req_hdrs.get("Authorization") == "[REDACTED]"
+            assert dict(ev.resp_headers).get("Set-Cookie") == "[REDACTED]"
+
+    assert seen_password == ["env-pass-42"]
+    assert seen_cors_headers == [("*", None)]
+    assert "Password protection enabled (passphrase set at startup)." in "\n".join(captured_lines)
+
+
+def test_share_cli_password_cors_origin_validation_and_no_record_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DEVDOOR_HOME", str(tmp_path / "share-reconcile-home"))
+    paths = resolve_paths()
+    save_credentials(
+        AuthCredentials(
+            token="dd_share_tok",
+            name="Share User",
+            email="share@example.com",
+            relay_url="https://relay.devdoor.dev",
+        ),
+        paths=paths,
+    )
+
+    runner = CliRunner()
+    for args, stdin_data in (
+        (["share", "--port", "3000", "--password", "   "], None),
+        (["share", "--port", "3000", "--password-stdin"], "   \n"),
+        (["share", "--port", "3000", "--cors-origin", "   "], None),
+        (["share", "--port", "3000", "--cors-origin", "*"], None),
+        (["share", "--port", "3000", "--domain", "   "], None),
+    ):
+        res = runner.invoke(app, args, input=stdin_data)
+        assert res.exit_code != 0, f"Expected failure for {args}"
+
+    # Verify --no-record-secrets overrides global record-secrets: true config
+    from devdoor.cli.share import ShareTarget
+    from devdoor.core.config import GlobalConfig, save_global_config
+
+    save_global_config(GlobalConfig(record_secrets=True), paths=paths)
+    recorded_flags: list[tuple[bool, tuple[str, ...]]] = []
+
+    async def fake_run_share(
+        *,
+        target: ShareTarget,
+        relay_url: str,
+        token: str,
+        subdomain: str | None = None,
+        domain: str | None = None,
+        password: str | None = None,
+        ttl_seconds: int | None = None,
+        preserve_host: bool = False,
+        allow_insecure: bool = False,
+        record_secrets: bool = False,
+        cors_allowed_origins: tuple[str, ...] = (),
+        use_tui: bool = False,
+    ) -> None:
+        del target, relay_url, token, subdomain, domain, password, ttl_seconds
+        del preserve_host, allow_insecure, use_tui
+        recorded_flags.append((record_secrets, cors_allowed_origins))
+
+    monkeypatch.setattr("devdoor.cli.share.run_share", fake_run_share)
+    res_override = runner.invoke(
+        app,
+        [
+            "share",
+            "--port",
+            "3000",
+            "--no-record-secrets",
+            "--cors-origin",
+            "HTTPS://App.Example.COM/",
+        ],
+    )
+    assert res_override.exit_code == 0, res_override.output
+    assert recorded_flags == [(False, ("https://app.example.com",))]
+
+
+async def test_share_run_share_rejects_blank_env_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = resolve_share_target(port=3000)
+    monkeypatch.setenv("DEVDOOR_SHARE_PASSWORD", "   ")
+    with pytest.raises(ValueError, match="DEVDOOR_SHARE_PASSWORD"):
+        await run_share(
+            target=target,
+            relay_url="http://127.0.0.1:19999",
+            token="dd_share_tok",
+        )
