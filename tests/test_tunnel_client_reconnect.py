@@ -15,6 +15,8 @@ from devdoor.core.protocol import (
     CLOSE_PROTOCOL_ERROR,
     CLOSE_TTL_EXPIRED,
     CLOSE_TUNNEL_DROPPED,
+    HEADER_SIZE,
+    MAX_CONTROL_PAYLOAD,
     BinaryFrame,
     FrameType,
     RegistrationResponse,
@@ -56,6 +58,15 @@ async def _run_app(app: web.Application) -> AsyncGenerator[int]:
 def test_compute_backoff_delay_exponential_with_cap() -> None:
     delays = [compute_backoff_delay(attempt, base=1.0, max_delay=30.0) for attempt in range(7)]
     assert delays == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_compute_backoff_delay_with_jitter_bounded() -> None:
+    samples = [
+        compute_backoff_delay(3, base=1.0, max_delay=30.0, jitter_ratio=0.25) for _ in range(30)
+    ]
+    assert all(6.0 <= delay <= 8.0 for delay in samples)
+    assert len(set(samples)) > 1
+    assert TunnelConfig(relay_url="https://relay.devdoor.dev", token="t").backoff_jitter > 0.0
 
 
 async def test_tunnel_client_reconnects_preserving_random_subdomain_and_handles_http() -> None:
@@ -267,5 +278,129 @@ async def test_tunnel_client_exits_without_retry_on_registration_rejection() -> 
             with pytest.raises(TunnelRejectionError, match="reserved"):
                 await asyncio.wait_for(client.run(), timeout=2.0)
             assert attempts == 1
+        finally:
+            await forwarder.close()
+
+
+async def test_tunnel_client_rejects_oversized_ws_frame() -> None:
+    oversized = encode_frame(
+        BinaryFrame(stream_id=1, frame_type=FrameType.DATA, payload=b"x" * 16)
+    )[:HEADER_SIZE] + (b"x" * (MAX_CONTROL_PAYLOAD + 1024))
+    closed_with_error = asyncio.Event()
+
+    async def oversized_relay_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_str()
+        await ws.send_str(
+            encode_registration_response(
+                RegistrationResponse(ok=True, url="https://big.devdoor.dev", subdomain="big")
+            )
+        )
+        await ws.send_bytes(oversized)
+        msg = await ws.receive()
+        if msg.type in {
+            aiohttp.WSMsgType.CLOSE,
+            aiohttp.WSMsgType.CLOSING,
+            aiohttp.WSMsgType.CLOSED,
+        }:
+            closed_with_error.set()
+        return ws
+
+    relay_app = web.Application()
+    relay_app.router.add_get("/ws/tunnel", oversized_relay_ws)
+
+    async with _run_app(relay_app) as relay_port:
+        router = Router.from_project(
+            ProjectConfig(services=[ServiceConfig(domain="local.test", port=3000)])
+        )
+        bus = TrafficEventBus()
+        forwarder = Forwarder(bus)
+        reconnect_seen = asyncio.Event()
+
+        def on_reconnecting(_attempt: int, _delay: float, _reason: str) -> None:
+            reconnect_seen.set()
+
+        client = TunnelClient(
+            config=TunnelConfig(
+                relay_url=f"http://127.0.0.1:{relay_port}",
+                token="dd_tok",
+                backoff_base=0.05,
+            ),
+            router=router,
+            forwarder=forwarder,
+            event_bus=bus,
+            on_reconnecting=on_reconnecting,
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(closed_with_error.wait(), timeout=2.0)
+            await asyncio.wait_for(reconnect_seen.wait(), timeout=2.0)
+        finally:
+            client.request_stop()
+            await asyncio.wait_for(task, timeout=2.0)
+            await forwarder.close()
+
+
+async def test_backoff_large_attempt_no_overflow_and_unexpected_text_raises_protocol_error() -> (
+    None
+):
+    from devdoor.core.protocol import ProtocolError
+
+    assert compute_backoff_delay(5000, base=1.0, max_delay=30.0) == 30.0
+    assert compute_backoff_delay(-5, base=-2.0, max_delay=-1.0) == 0.0
+
+    attempt_count = 0
+
+    async def text_then_close_relay(request: web.Request) -> web.WebSocketResponse:
+        nonlocal attempt_count
+        attempt_count += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_str()
+        if attempt_count == 1:
+            # Close before registration response -> treated as reconnectable, not fatal
+            await ws.close(code=1011, message=b"restart")
+            return ws
+        await ws.send_str(
+            encode_registration_response(
+                RegistrationResponse(ok=True, url="https://txt.devdoor.dev", subdomain="txt")
+            )
+        )
+        # Post-handshake TEXT frame violates binary protocol and must raise ProtocolError
+        await ws.send_str("unexpected-text-control-frame")
+        await ws.receive()
+        return ws
+
+    relay_app = web.Application()
+    relay_app.router.add_get("/ws/tunnel", text_then_close_relay)
+
+    async with _run_app(relay_app) as relay_port:
+        router = Router.from_project(
+            ProjectConfig(services=[ServiceConfig(domain="local.test", port=3000)])
+        )
+        bus = TrafficEventBus()
+        forwarder = Forwarder(bus)
+        reasons: list[tuple[int, str]] = []
+
+        def on_reconnecting(attempt: int, _delay: float, reason: str) -> None:
+            reasons.append((attempt, reason))
+
+        client = TunnelClient(
+            config=TunnelConfig(
+                relay_url=f"http://127.0.0.1:{relay_port}",
+                token="dd_tok",
+                backoff_base=0.05,
+                backoff_jitter=0.0,
+            ),
+            router=router,
+            forwarder=forwarder,
+            event_bus=bus,
+            on_reconnecting=on_reconnecting,
+        )
+        try:
+            with pytest.raises(ProtocolError, match="Unexpected TEXT"):
+                await asyncio.wait_for(client.run(), timeout=3.0)
+            assert len(reasons) == 1
         finally:
             await forwarder.close()
