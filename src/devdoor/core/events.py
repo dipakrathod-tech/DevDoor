@@ -8,6 +8,7 @@ import itertools
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, computed_field
@@ -33,15 +34,16 @@ SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
 class BodyTapBuffer:
     """Bounded in-memory byte tap that caps captured body previews at ``max_bytes``."""
 
-    def __init__(self, *, max_bytes: int = MAX_BODY_CAPTURE_BYTES) -> None:
+    def __init__(self, *, max_bytes: int = MAX_BODY_CAPTURE_BYTES, enabled: bool = True) -> None:
         self._max_bytes = max_bytes
-        self._buffer = bytearray()
+        self._enabled = enabled
+        self._buffer: bytearray | None = bytearray() if enabled else None
         self._truncated = False
 
     def write(self, chunk: bytes) -> None:
         """Tee ``chunk`` into the bounded preview without buffering excess bytes."""
-        if not chunk or self._truncated:
-            if chunk:
+        if not self._enabled or self._buffer is None or not chunk or self._truncated:
+            if self._enabled and chunk:
                 self._truncated = True
             return
 
@@ -58,6 +60,8 @@ class BodyTapBuffer:
 
     def snapshot(self) -> tuple[bytes, bool]:
         """Return ``(preview_bytes, truncated)``."""
+        if not self._enabled or self._buffer is None:
+            return b"", False
         return bytes(self._buffer), self._truncated
 
 
@@ -72,6 +76,51 @@ def redact_headers(
     return tuple(
         (name, "[REDACTED]" if name.lower() in SENSITIVE_HEADER_NAMES else value)
         for name, value in headers
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedExchangeCapture:
+    """Filtered headers and bounded previews produced for one exchange event."""
+
+    req_headers: tuple[tuple[str, str], ...]
+    resp_headers: tuple[tuple[str, str], ...]
+    req_body_preview: bytes
+    resp_body_preview: bytes
+    req_body_truncated: bool
+    resp_body_truncated: bool
+
+
+def prepare_exchange_capture(
+    *,
+    log_mode: LogMode,
+    req_headers: tuple[tuple[str, str], ...],
+    resp_headers: tuple[tuple[str, str], ...],
+    req_tap: BodyTapBuffer,
+    resp_tap: BodyTapBuffer,
+    record_secrets: bool = False,
+) -> PreparedExchangeCapture | None:
+    """Apply ``log_mode`` suppression and default header redaction before event emission."""
+    if log_mode == "off":
+        return None
+    if log_mode == "minimal":
+        return PreparedExchangeCapture(
+            req_headers=(),
+            resp_headers=(),
+            req_body_preview=b"",
+            resp_body_preview=b"",
+            req_body_truncated=False,
+            resp_body_truncated=False,
+        )
+    req_preview, req_truncated = req_tap.snapshot()
+    resp_preview, resp_truncated = resp_tap.snapshot()
+    return PreparedExchangeCapture(
+        req_headers=redact_headers(req_headers, include_secrets=record_secrets),
+        resp_headers=redact_headers(resp_headers, include_secrets=record_secrets),
+        req_body_preview=req_preview,
+        resp_body_preview=resp_preview,
+        req_body_truncated=req_truncated,
+        resp_body_truncated=resp_truncated,
     )
 
 
