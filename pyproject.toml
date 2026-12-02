@@ -1,6 +1,6 @@
 [project]
 name = "devdoor"
-version = "0.2.0"
+version = "0.2.1"
 description = "Open-source local HTTPS domain proxy, streaming tunnel client, and TUI inspector"
 readme = "README.md"
 license = "MIT"
