@@ -5,7 +5,7 @@ All notable changes to DevDoor are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-02
 
 ### Added
 - Standard `-h` / `--help` short option across all DevDoor commands and subcommands, plus root `-v` / `-V` / `--version` options matching `devdoor version`.

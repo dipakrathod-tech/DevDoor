@@ -9,7 +9,7 @@ def _resolve_version() -> str:
     try:
         return version("devdoor")
     except PackageNotFoundError:
-        return "0.2.0"
+        return "0.2.1"
 
 
 __version__ = _resolve_version()
