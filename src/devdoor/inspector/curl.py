@@ -1,5 +1,8 @@
 """Safe shell-quoted cURL snippet generation with default secret redaction."""
 
+# AI Citation (CS50x): Gemini (via Antigravity) assisted with drafting, refactoring,
+# documentation, and test generation; overall design and core work remain the author's own.
+
 from __future__ import annotations
 
 import shlex

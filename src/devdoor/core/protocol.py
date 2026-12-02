@@ -1,5 +1,8 @@
 """Zero-dependency wire protocol shared by DevDoor and devdoor-relay."""
 
+# AI Citation (CS50x): Gemini (via Antigravity) assisted with drafting, refactoring,
+# documentation, and test generation; overall design and core work remain the author's own.
+
 from __future__ import annotations
 
 import json

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Verify changed/added executable lines in src/devdoor meet >= 80% coverage from coverage.xml."""
 
+# AI Citation (CS50x): Gemini (via Antigravity) assisted with drafting, refactoring,
+# documentation, and test generation; overall design and core work remain the author's own.
+
 from __future__ import annotations
 
 import argparse

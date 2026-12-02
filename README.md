@@ -1,230 +1,157 @@
-<h1 align="center">DevDoor</h1>
+# DevDoor
+#### Video Demo:  <URL HERE>
+#### Description:
 
-<p align="center">
-  Local HTTPS domains, streaming tunnels, and built-in TUI request replay—100% open-source in Python.
-</p>
+**DevDoor** is an open-source, cross-platform Python (3.15+) developer CLI, local HTTPS domain reverse proxy, streaming public tunnel client, and interactive terminal request inspector/replay workbench. It solves two everyday local development bottlenecks without requiring closed-source binaries or paywalled features:
 
-<p align="center">
-  <a href="https://github.com/dipakrathod-tech/DevDoor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dipakrathod-tech/DevDoor/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <img src="https://img.shields.io/badge/python-3.15%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.15+">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-111827?style=flat-square" alt="Platform">
-  <a href="https://github.com/dipakrathod-tech/devdoor-relay"><img src="https://img.shields.io/badge/relay-open%20source-16a34a?style=flat-square" alt="Open Source Relay"></a>
-</p>
+1. **Zero-friction trusted local HTTPS domains:** Instead of juggling raw `localhost:3000` / `localhost:8080` ports or manually minting certificates and editing `/etc/hosts`, `devdoor start myapp --port 3000` (or `devdoor up` with a `devdoor.yaml` manifest) maps local services to trusted HTTPS URLs such as `https://myapp.test` on macOS and Linux, or zero-admin `https://myapp.localhost:10443` on Windows. Requests can be routed by longest URL path prefix (for example `/api` to `:8080` and `/` to `:3000`) with live WebSocket support and optional CORS header injection.
+2. **One-command streaming public sharing & request replay:** `devdoor share --port 3000` (or `devdoor share myapp` for a multi-route project) opens an outbound multiplexed WebSocket tunnel to an open-source [`devdoor-relay`](https://github.com/dipakrathod-tech/devdoor-relay) server (hosted by default at `https://relay.dipakrathod.me`, or any self-hosted relay via `--relay`, `DEVDOOR_RELAY_URL`, or `devdoor config set relay`). Rather than buffering entire HTTP messages into memory, DevDoor streams request/response bodies, Server-Sent Events (SSE), and WebSockets chunk-by-chunk with per-stream flow control. Traffic from both local HTTPS domains and public tunnels is recorded in a bounded WAL-mode SQLite database (`~/.devdoor/inspector.db`) with sensitive headers redacted by default, so developers can inspect headers and bodies, export `cURL` snippets, or deterministically replay webhooks locally via the `Textual` TUI (`devdoor inspect` / `devdoor share --tui`) and `devdoor logs`.
 
-```text
-myapp.test        → localhost:3000
-myapp.test/api    → localhost:8080
-dashboard.test    → localhost:5173
-share --port 3000 → https://brisk-otter.relay.dipakrathod.me  (streaming SSE + WebSockets + replay)
-```
+## Quick Start & Testing
 
-## Why DevDoor?
-
-- **Both sides open-source:** Pair the CLI with the self-hostable [`devdoor-relay`](https://github.com/dipakrathod-tech/devdoor-relay) server—no closed relay or paywalled vanity subdomains, custom domains, passwords, or TTLs.
-- **True streaming & WebSockets:** Multiplexes HTTP body chunks, SSE/LLM streams, and WebSockets (Vite/Next.js HMR) over a single backpressure-controlled connection instead of buffering entire payloads in memory.
-- **Built-in TUI Inspector & Replay:** Inspect live headers and bodies, copy as `cURL`, and replay captured webhooks locally even after closing a tunnel (`devdoor inspect`).
-- **Cross-platform:** Trusted local `.test` HTTPS on macOS and Linux, plus zero-admin `*.localhost` mode (and optional elevated `.test`) on Windows.
-
-## Installation
-
-Requires **Python 3.15+** and [`uv`](https://docs.astral.sh/uv/) (or `pipx`):
+DevDoor requires **Python 3.15+** and [`uv`](https://docs.astral.sh/uv/) (or `pipx`). From a source checkout:
 
 ```bash
-uv tool install devdoor
-# or: pipx install devdoor
-```
-
-Or run from a source checkout:
-
-```bash
-git clone https://github.com/dipakrathod-tech/DevDoor.git
-cd DevDoor
 uv sync
 uv run devdoor --help
 ```
 
-## Quick Start
-
-Map a local app to a trusted HTTPS domain:
+Common workflows:
 
 ```bash
-devdoor start myapp --port 3000
-# https://myapp.test → localhost:3000
+# Local trusted HTTPS domain with path routing
+devdoor start myapp --port 3000 --route /api=8080
+
+# Multi-service project manifest (devdoor.yaml)
+devdoor up
+devdoor list
+devdoor down
+
+# Public streaming tunnel + interactive Textual inspector
+devdoor login
+devdoor share --port 3000 --tui
+
+# Inspect and replay captured requests later
+devdoor inspect
+devdoor logs --follow
+
+# Health check and clean OS teardown
+devdoor doctor
+devdoor reset --dry-run
+devdoor reset
 ```
 
-Expose a local server (or multi-route project) to the internet:
+Verification suite (type checking, linting, architectural import boundaries, floor checks, unit/integration tests with coverage, and security static analysis):
 
 ```bash
-devdoor share --port 3000
-# https://brisk-otter.relay.dipakrathod.me → localhost:3000
+./scripts/check.sh fast   # pyright strict, ruff check/format, import-linter, floor_guard
+./scripts/check.sh task   # fast checks + pytest --cov + >= 80% changed-line guard + bandit
 ```
 
-## Local HTTPS Domains
+## Architecture Overview
 
-Start and stop local domains with automatic Root CA trust and per-domain SNI TLS certificates:
+DevDoor enforces strict one-way module dependencies checked continuously via `import-linter` (configured in `pyproject.toml`):
 
-```bash
-devdoor start myapp --port 3000
-devdoor start api --port 8080
-devdoor start myapp --port 3000 --wait --timeout 15s   # wait until upstream listens
-devdoor stop myapp                                      # stop one domain
-devdoor stop                                            # stop all domains
+```text
+devdoor.cli  ──▶  devdoor.tunnel / devdoor.platform / devdoor.inspector / devdoor.tui
+                         │                │                  │
+                         ▼                ▼                  ▼
+                  devdoor.proxy.certs & https_server   devdoor.core + devdoor.proxy.forwarder
+                                                              │
+                                                              ▼
+                                                  devdoor.core.protocol (100% stdlib)
 ```
 
-Bare names default to `.test` on macOS/Linux (or `.localhost` in zero-admin Windows mode; override globally with `devdoor config set default-tld ...`). You can specify any custom TLD or upstream host explicitly:
+`devdoor.core.protocol` has zero third-party dependencies so the wire framing codec stays cleanly decoupled and interoperable with `devdoor-relay`. Likewise, `devdoor.core` and `devdoor.proxy.forwarder` cannot import higher-level CLI, TUI, tunnel, or platform packages, allowing `devdoor share` to execute routing, streaming forwarding, and traffic capture in-process without needing elevated privileges or a background daemon.
 
-```bash
-devdoor start app.loc --port 3000                 # https://app.loc -> 127.0.0.1:3000
-devdoor start my.demo --port 4000 --host ::1      # https://my.demo -> [::1]:4000
-```
+## Design Choices & Trade-Offs
 
-> **Note:** Avoid `.local`—it is reserved for mDNS and can cause slow DNS lookups on macOS and Linux.
+### 1. 9-Byte Binary Multiplexed Framing (`protocol.py`) vs. Buffered JSON/Base64 or Protobuf
+To carry concurrent HTTP requests, SSE/LLM streams, large payloads, and WebSocket frames over a single persistent outbound WebSocket (`/ws/tunnel`), DevDoor uses a compact 9-byte big-endian `!IBI` header (`stream_id`, `frame_type`, `payload_length`) paired with UTF-8 JSON metadata only on `STREAM_OPEN`, raw binary chunks on `DATA`/`WS_FRAME`, and per-stream `WINDOW_UPDATE` flow control. Buffering whole HTTP bodies in JSON/Base64 was rejected because it adds ~33% bandwidth overhead, spikes memory on large downloads, and breaks SSE streaming. Protobuf/MessagePack was rejected to keep `src/devdoor/core/protocol.py` 100% Python standard library (`struct` + `json`), verified with cross-repo contract fixtures (`tests/fixtures/protocol_vectors.json`).
 
-Route multiple URL paths under one domain:
+### 2. Unified `aiohttp` Networking Stack vs. Separate HTTP Server/Client Libraries
+DevDoor uses `aiohttp` across four roles: the local HTTP redirector and SNI TLS proxy (`LocalProxyServer`), the streaming HTTP/WS upstream forwarder (`Forwarder`), the loopback HTTP/WS control API (`DevDoorEngine`), and the outbound REST/WebSocket tunnel client (`AuthClient`, `RelayApiClient`, `TunnelClient`). Mixing frameworks such as `uvicorn`/`starlette` plus `httpx` would double runtime dependencies and complicate streaming handoffs between `LocalProxyServer`, `StreamMux`, and `Forwarder`. Local HTTP/2 ALPN termination was deferred so `aiohttp` could handle HTTP/1.1, WebSockets, and `ssl.SSLContext.sni_callback` in a single cohesive stack.
 
-```bash
-devdoor start myapp --port 3000 --route /api=8080 --route /ws=9000 --cors
-devdoor start myapp --port 3000 --no-cors
-```
+### 3. Cross-Platform Loopback Control Plane & Windows `.localhost` Default
+Traditional Unix reverse-proxy daemons rely on `os.fork()`, Unix domain sockets (`AF_UNIX`), and mandatory root port forwarding—none of which translate smoothly to Windows or user-space `uv`/`pipx` installations. Instead, `DevDoorEngine` spawns detached background processes via cross-platform `subprocess.Popen` flags (`start_new_session=True` on POSIX; `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows) and serves a bearer-authenticated HTTP/WebSocket control API strictly on `127.0.0.1` (`~/.devdoor/daemon.json` with `0600` permissions). Elevated `sudo` commands on macOS/Linux run *only* for targeted OS adapter operations (CA trust, `# devdoor` hosts entries, and `pfctl`/`iptables`/`nft`), while Windows defaults to zero-admin `*.localhost:10443` with optional opt-in `.test` elevation.
 
-Or declare services in `devdoor.yaml` (or `.devdoor.yaml`) at your project root:
+### 4. Pure-Python `Textual` TUI & WAL SQLite Store vs. Bundled Web SPA
+Rather than bundling a Node/TypeScript browser dashboard into a Python CLI wheel, DevDoor ships a pure-Python `Textual` terminal UI (`InspectorApp`) backed by `aiosqlite` in WAL mode (`~/.devdoor/inspector.db`), while exposing `/_control/exchanges*` and `/_control/replay/{id}` endpoints so a browser UI can be layered cleanly later. During security and performance review, dropping `inspector.db` altogether was considered and rejected in favor of keeping capture history with three safeguards: capture-time redaction of sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) when `record_secrets=False`, `log_mode` suppression (`minimal` skips body taps/headers; `off` disables emission and SQLite writes), and batched pruning (every 25 committed writes, capped at `inspector_max_exchanges`, default `1000`, and `1 MiB` body preview per side).
 
-```yaml
-services:
-  - domain: myapp
-    port: 3000
-    routes:
-      - path: /api
-        port: 8080
-  - domain: dashboard
-    port: 5173
-log_mode: full   # full | minimal | off
-cors: true       # inject dev CORS headers on proxied responses
-```
+### 5. Tagged OS Modifications & Safe Two-Tier Reset
+Because local `.test` domains modify host trust stores, hosts files, and firewall NAT rules, DevDoor tags every managed `/etc/hosts` line with `# devdoor`, isolates macOS PF rules inside `/etc/pf.anchors/com.devdoor` (validating `/etc/pf.conf` via `pfctl -vnf` before reload), isolates Linux NAT rules in dedicated `DEVDOOR` `iptables`/`nft` chains/tables, and checks target ports before removing Windows `netsh` rules. Cleanup is separated into `devdoor reset` (probes OS state, tears down daemon/hosts/firewall/CA while preserving `auth.json`, preferences in `config.yaml`, and `inspector.db`) and `devdoor reset --all` / `devdoor uninstall` (removes allowlisted `~/.devdoor` artifacts only after path-safety validation rejecting symlinks, `$HOME`, and system roots).
 
-```bash
-devdoor up                             # start all project services
-devdoor up --config /path/to/devdoor.yaml
-devdoor down                           # stop project services only
-```
+### 6. Per-Relay Credential Scoping & Bounded `StreamMux` Backpressure
+Stored credentials in `~/.devdoor/auth.json` are bound to their canonicalized `relay_url` so passing `--relay` to a self-hosted endpoint never leaks a primary token. Relay precedence follows `--relay > DEVDOOR_RELAY_URL > config.yaml > auth.json > default`, requiring `https://` (`wss://`) for non-loopback relays unless explicitly overridden (`--allow-insecure-relay`). Inside `StreamMux`, inbound per-stream queues are bounded (`4096` frames / `2 MiB` per stream, `128` streams / `128 MiB` total), replenishing `1 MiB` windows via `WINDOW_UPDATE` every `512 KiB` and evicting the largest stalled stream with `RST("flow_control_error")` rather than stalling healthy streams or exhausting memory.
 
-## Internet Sharing & Self-Hosting
+## File-by-File Project Walkthrough
 
-By default, DevDoor connects to the official hosted relay at `https://relay.dipakrathod.me`—override it anytime with `--relay`, `DEVDOOR_RELAY_URL`, or `devdoor config set relay` to point at your own self-hosted `devdoor-relay` server.
+### Package Entrypoints & Core Engine (`src/devdoor/` & `src/devdoor/core/`)
+- `src/devdoor/__init__.py`: Resolves the installed `devdoor` package version (`0.2.1` fallback) and exports `__version__`.
+- `src/devdoor/__main__.py`: Enables running the CLI directly via `python -m devdoor`.
+- `src/devdoor/core/__init__.py`: Package marker for core runtime modules.
+- `src/devdoor/core/protocol.py`: 100% Python stdlib wire protocol module shared with `devdoor-relay`. Defines `FrameType`, `WsOpcode`, `ProtocolError`, `RegistrationRequest`, `RegistrationResponse`, `BinaryFrame`, `StreamOpenRequest`, `StreamOpenResponse`, `WsOpenOk`, `!IBI` 9-byte binary frame packing/unpacking (`encode_frame`/`decode_frame`), and validation for `STREAM_OPEN`, `DATA`, `END`, `RST`, `WS_FRAME`, `WINDOW_UPDATE`, and `HEARTBEAT` frames.
+- `src/devdoor/core/config.py`: Implements `GlobalConfig`, `ProjectConfig`, `ServiceConfig`, `RegisteredService`, `RouteConfig`, `DevDoorPaths`, `resolve_paths` (`DEVDOOR_HOME` support), upward `devdoor.yaml`/`.devdoor.yaml` discovery (`discover_project_config`, `load_project_config`), cross-process `config.lock` file locking (`with_config_lock`), atomic file writes (`atomic_write_text`), domain/TLD/port/IPv6/URL/CORS validation, and duration parsing (`parse_duration_seconds`).
+- `src/devdoor/core/router.py`: Host normalization (`normalize_host`) and longest-prefix, segment-boundary-safe request routing (`Router`, `RouteMatch`) supporting `strip_prefix` while preserving query strings and hot-reloading compiled routing tables atomically.
+- `src/devdoor/core/events.py`: Non-blocking `TrafficEventBus` with `BodyTapBuffer` (capped at `1 MiB` per request/response), capture-time sensitive header redaction (`redact_headers`), `CapturedExchange` Pydantic schema, `log_mode` filtering, and formatted access log lines (`format_access_log`).
+- `src/devdoor/core/engine.py`: Cross-platform detached process spawning (`launch_detached_process`, `build_detached_popen_kwargs`), `psutil`-based liveness/ownership checks, `daemon.json` persistence, and `DevDoorEngine` serving the loopback `127.0.0.1` bearer-authenticated HTTP/WebSocket control plane (`/_control/status`, `/_control/reload`, `/_control/shutdown`, `/_control/events`).
 
-Authenticate via browser OAuth (`GitHub` / `OIDC`) or an API token, then share a local port or a `devdoor.yaml` multi-route service:
+### Proxy & TLS Termination (`src/devdoor/proxy/`)
+- `src/devdoor/proxy/__init__.py`: Exports `Forwarder` and `wait_for_upstream`.
+- `src/devdoor/proxy/certs.py`: `CertManager` and `CertMetadata` built on `cryptography`. Mints a 10-year ECDSA P-256 Root CA (`rootCA.pem`/`rootCA-key.pem` with `0600` key permissions), issues 1-year SAN leaf certificates per domain with 30-day renewal checks, and installs `ssl.SSLContext.sni_callback` for dynamic SNI selection.
+- `src/devdoor/proxy/forwarder.py`: Streaming HTTP/1.1 and bidirectional WebSocket `Forwarder` shared by both the local HTTPS proxy and `StreamMux`. Handles hop-by-hop header stripping, `X-Forwarded-*` injection, `OPTIONS` CORS preflight interception and origin allowlist validation (`is_local_dev_origin`), unbuffered chunk/SSE streaming (`auto_decompress=False`), `502` HTML/JSON upstream-down responses, and `wait_for_upstream` TCP readiness polling.
+- `src/devdoor/proxy/https_server.py`: `LocalProxyServer` running the local HTTP-to-HTTPS redirect listener (`:10080`) and SNI-aware HTTPS reverse proxy (`:10443`) using `CertManager`, `Router`, and `Forwarder`.
 
-```bash
-devdoor login                                         # browser OAuth device flow
-devdoor login --token dd_your_api_token               # headless / CI / self-hosted token
-printf '%s\n' "$DEVDOOR_TOKEN" | devdoor login --token-stdin  # read token without shell history
-devdoor logout                                        # clear stored local credentials
-devdoor config set relay https://tunnel.example.com   # point to your own devdoor-relay
-devdoor config set upstream-host ::1                  # default upstream host (default: 127.0.0.1)
-devdoor config set control-port 19500                 # fixed loopback control port (0 = ephemeral)
-devdoor config set connect-timeout 5.0                # upstream TCP connect timeout (seconds)
-devdoor config set max-exchanges 1000                 # bounded inspector.db history size
-devdoor config set cors-origins https://app.example.com  # default public CORS allowlist
-devdoor config unset cors-origins                     # clear optional setting back to default
-devdoor config set record-secrets false               # default: redact Cookie/Authorization at capture
-devdoor config show                                   # inspect current config & relay source
+### Cross-Platform OS Adapters (`src/devdoor/platform/`)
+- `src/devdoor/platform/__init__.py`: `get_platform_adapter` factory selecting the macOS, Linux, or Windows adapter based on runtime OS and elevation configuration.
+- `src/devdoor/platform/base.py`: Defines `OSPlatformAdapter` protocol, `PlatformAdapterError`, `PosixHostsMixin`, `# devdoor` tagged hosts-file line parsing/rendering (`list_managed_hosts`, `render_hosts_with_added`, `render_hosts_without_all_devdoor`), port pair validation, and injected `CommandRunner` helpers (`run_checked`, `write_system_text`, `remove_system_file`, `mutate_hosts_file`).
+- `src/devdoor/platform/darwin.py`: `DarwinAdapter` managing macOS System Keychain Root CA trust (`security`), `/etc/hosts`, and `/etc/pf.anchors/com.devdoor` + `/etc/pf.conf` port forwarding (`80/443 -> http_port/https_port`) with `pf-token` tracking and `pfctl -vnf` validation.
+- `src/devdoor/platform/linux.py`: `LinuxAdapter` supporting Debian/Ubuntu, RHEL/Fedora, and Arch Linux CA anchor directories (`update-ca-certificates`, `update-ca-trust`, `trust`), `/etc/hosts`, and `DEVDOOR` NAT redirect rules via `iptables` or `nft`.
+- `src/devdoor/platform/windows.py`: `WindowsAdapter` defaulting to zero-admin `*.localhost` HTTPS while providing optional elevated `.test` support via `certutil` (CurrentUser Root store), Windows `hosts`, and `netsh interface portproxy`.
 
-devdoor share --port 3000                             # random subdomain
-devdoor share myapp                                   # share multi-route devdoor.yaml service
-devdoor share --port 3000 --host ::1                  # forward tunnel traffic to non-IPv4 loopback
-devdoor share --port 3000 --subdomain demo            # reserved vanity subdomain
-devdoor share --port 3000 --password-stdin            # read Basic Auth passphrase from stdin (or DEVDOOR_SHARE_PASSWORD)
-devdoor share --port 3000 --ttl 30m                   # auto-expire after 30 minutes
-devdoor share --port 3000 --domain api.example.com    # verified custom domain
-devdoor share --port 3000 --preserve-host             # preserve incoming public Host header
-devdoor share --port 3000 --cors                      # non-credentialed wildcard CORS (*)
-devdoor share --port 3000 --cors-origin https://app.example.com  # credentialed CORS allowlist
-devdoor share --port 3000 --tui                       # live Textual inspector during share
-devdoor list --relay https://tunnel.example.com       # inspect local domains + relay tunnels
-```
+### Streaming Tunnel Client (`src/devdoor/tunnel/`)
+- `src/devdoor/tunnel/__init__.py`: Package marker for tunnel client modules.
+- `src/devdoor/tunnel/httperr.py`: `RelayRequestError`, `ManagedHttpClient` (shared `aiohttp.ClientSession` lifecycle), JSON error decoding, and actionable network/TLS error formatting.
+- `src/devdoor/tunnel/auth_client.py`: Relay URL normalization (`normalize_relay_url`), precedence resolution (`resolve_relay_with_source`), per-relay credential persistence (`auth.json`), `DEVDOOR_TOKEN` support, and `AuthClient` implementing static token verification and browser OAuth device-poll login (`webbrowser`).
+- `src/devdoor/tunnel/relay_api.py`: `SubdomainValidationError`, `validate_subdomain` (DNS label format + reserved/protected brand checks), typed Pydantic records (`DomainRecord`, `SubdomainRecord`, `ActiveTunnelRecord`), and `RelayApiClient` for custom domain verification, vanity subdomain management, and active tunnel inspection.
+- `src/devdoor/tunnel/mux.py`: `StreamMux`, `StreamWindow`, and `StreamContext` managing concurrent multiplexed HTTP and WebSocket streams over binary frames, per-stream `WINDOW_UPDATE` credit accounting, bounded inbound queues, slow-stream eviction, upstream HTTP/WS forwarding, and `TrafficEventBus` emission.
+- `src/devdoor/tunnel/client.py`: `TunnelClient` and `TunnelConfig` managing `/ws/tunnel` WebSocket registration handshakes, `20s` heartbeat pings with `45s` watchdog timeout, terminal close-code handling (`4000`–`4003`), and `secrets`-jittered exponential reconnect backoff (`compute_backoff_delay`).
 
-Non-loopback relay endpoints require `https://` (`wss://` for `/ws/tunnel`) by default; pass `--allow-insecure-relay` (or set `DEVDOOR_ALLOW_INSECURE_RELAY=1`) only on trusted private networks. Captured traffic in `inspector.db` respects `log_mode` (`full` / `minimal` / `off`) and redacts `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and `X-Api-Key` headers at capture time unless `--record-secrets` or `devdoor config set record-secrets true` is enabled.
+### Request Inspector, Replay & Textual TUI (`src/devdoor/inspector/` & `src/devdoor/tui/`)
+- `src/devdoor/inspector/__init__.py`: Exports `InspectorStore`, `ReplayService`, `MAX_STORED_EXCHANGES`, `ExchangeNotFoundError`, and `TruncatedBodyError`.
+- `src/devdoor/inspector/store.py`: `InspectorStore` managing async WAL-mode SQLite persistence (`~/.devdoor/inspector.db`) via `aiosqlite`, indexing captured exchanges, filtering by domain/method/status/search text, subscribing to `TrafficEventBus`, and performing batched row pruning (`inspector_max_exchanges`).
+- `src/devdoor/inspector/replay.py`: `ReplayService` validating target ports (blocking DevDoor's own control/proxy ports), HTTP methods, and headers (`validate_replay_target`, `validate_header_pairs`), guarding against silent replay of truncated `> 1 MiB` bodies, and dispatching replayed requests through `Forwarder`.
+- `src/devdoor/inspector/curl.py`: Generates safe POSIX (`shlex.quote`) and PowerShell single-quoted `cURL` commands (`build_curl_command`) with sensitive headers redacted unless explicitly revealed.
+- `src/devdoor/inspector/daemon_hook.py`: `create_inspector_control_extender` and `attach_inspector_to_engine` adding `/_control/exchanges`, `/_control/exchanges/{id}`, `DELETE /_control/exchanges`, and `POST /_control/replay/{id}` endpoints to `DevDoorEngine`.
+- `src/devdoor/tui/__init__.py`: Exports `InspectorApp`, `ShareTunnelStatus`, `run_inspect_tui`, and `run_share_tui`.
+- `src/devdoor/tui/inspector_app.py`: Full `Textual` application (`InspectorApp`, `EditReplayModal`, `ConfirmClearModal`) supporting live filtering, status/method/duration tables, request/response header and JSON/text body inspection, clipboard/`cURL` export, interactive header/body edit-and-replay, clear history confirmation, and live tunnel status bar during `devdoor share --tui`.
 
-Manage verified custom domains and reserved vanity subdomains:
+### CLI Layer (`src/devdoor/cli/`)
+- `src/devdoor/cli/__init__.py`: Package marker for Typer CLI modules.
+- `src/devdoor/cli/app.py`: Root Typer app (`devdoor`) registering all commands (`start`, `stop`, `up`, `down`, `list`/`ls`, `doctor`, `reset`, `uninstall`, `login`, `logout`, `share`, `inspect`, `logs`, `config`, `domain`, `subdomain`, `version`, `upgrade`/`update`, plus hidden `_daemon`), `-h/--help`, and `-v/-V/--version`.
+- `src/devdoor/cli/validators.py`: Shared Typer parameter validators (`parse_cli_log_mode`, `parse_cli_port`, `resolve_wait_timeout`, `CLI_CONTEXT_SETTINGS`).
+- `src/devdoor/cli/auth.py`: Implements `devdoor login`, `devdoor logout`, and `devdoor config set|unset|show` with atomic config mutation and validation.
+- `src/devdoor/cli/domains.py`: Implements `devdoor domain add|list|verify|remove` and `devdoor subdomain list|release`.
+- `src/devdoor/cli/local.py`: Implements the local HTTPS daemon lifecycle (`start`, `stop`, `up`, `down`, `list`, `doctor`, `reset`, `uninstall`, and `_daemon`), rollback on partial registration failure, dry-run reset planning, and `$DEVDOOR_HOME` path-deletion safety guards (`_ensure_safe_devdoor_home`).
+- `src/devdoor/cli/share.py`: Implements `devdoor share` (`--port` or `devdoor.yaml` service target resolution, password stdin/env resolution, CORS options, TTL parsing, live stdout access logs, or `--tui` mode).
+- `src/devdoor/cli/inspector.py`: Implements `devdoor inspect` and `devdoor logs` (historical reads, `--follow` WebSocket/DB tailing, `--flush`, and `--json`).
 
-```bash
-devdoor domain add api.example.com
-devdoor domain verify api.example.com
-devdoor domain list
-devdoor domain remove api.example.com
+### Test Suite, Guard Scripts, Configuration & Documentation
+- `tests/fixtures/protocol_vectors.json`: Deterministic wire-protocol binary/JSON parity test vectors.
+- `tests/test_protocol.py`: Verifies `protocol.py` stdlib-only AST imports, constant invariants, frame round-trips, and fixture vector parity.
+- `tests/test_proxy_core_config.py`, `tests/test_proxy_core_router.py`, `tests/test_proxy_core_forwarder.py`, `tests/test_proxy_core_engine.py`: Unit and live loopback integration tests for `devdoor.yaml` discovery, locking, longest-prefix routing, SSE/WebSocket streaming, CORS, `502` fallback, bearer-authenticated `/_control/*` endpoints, and detached process helpers.
+- `tests/test_configurable_settings_core.py` & `tests/test_configurable_settings_cli.py`: Verifies global config inheritance, port collision checks, IPv6 upstreams, `cors_origins`, and CLI `config set|unset|show` behavior.
+- `tests/test_tunnel_client_auth.py`, `tests/test_tunnel_client_domains.py`, `tests/test_tunnel_client_mux.py`, `tests/test_tunnel_client_reconnect.py`, `tests/test_tunnel_client_share.py`: Verifies relay precedence, OAuth/token flows, custom domain & subdomain commands, `StreamMux` window backpressure & slow-stream eviction, jittered reconnect backoff, terminal close codes, and end-to-end `devdoor share` against mock WS relays.
+- `tests/test_local_https_proxy.py`, `tests/test_local_https_posix.py`, `tests/test_local_https_windows.py`, `tests/test_local_https_cli.py`: Verifies Root CA + dynamic SNI leaf cert minting/TLS handshakes, mocked macOS/Linux/Windows adapter commands, `start`/`up`/`stop`/`down`/`list`/`doctor`, and `reset --dry-run` / `uninstall` safety guards.
+- `tests/test_inspector_store_replay.py`, `tests/test_inspector_control_logs.py`, `tests/test_inspector_tui_app.py`: Verifies SQLite WAL capture/redaction/pruning, replay validation, `cURL` quoting, `/_control/exchanges*` & `logs` CLI, and headless `Textual` pilot UI interactions.
+- `tests/test_smoke.py`: Verifies package version parity and `devdoor --help` / `python -m devdoor version` CLI smoke execution.
+- `scripts/check.sh`, `scripts/coverage_guard.py`, `scripts/floor_guard.py`: Local/CI quality gate runner (`fast`, `task`, `full`), diff-scoped `coverage.xml` checker (`>= 80%`), and `CONSTRAINTS.md` floor/suppression/stub/brand guard.
+- `pyproject.toml`, `uv.lock`, `.python-version`, `CONSTRAINTS.md`, `.gitignore`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `SUPPORT.md`: Package metadata, locked dependency graph, Python 3.15 pin, quality contract, and community governance files.
+- `docs/README.md`, `docs/architecture.md`, `docs/configuration-and-cli.md`, `docs/guides.md`, `docs/troubleshooting.md`, `docs/decisions/ADR-001`–`ADR-006`: Client user documentation, reference tables, operational recovery runbooks, and Architecture Decision Records.
+- `.github/`: GitHub Actions CI (`ci.yml` across Ubuntu, macOS, Windows on Python 3.15), release workflow (`publish.yml`), and issue/PR templates.
 
-devdoor subdomain list
-devdoor subdomain release demo
-```
+## Disclosure of AI Assistance & External Services
 
-### Browser Warning Gate
-
-Random-subdomain tunnels display a one-time interstitial notice on browser page loads to protect shared relay domains. It is skipped automatically for vanity subdomains, custom domains, password-protected tunnels, and programmatic HTTP clients (`curl`, webhooks, `fetch`/XHR, CORS preflights, WebSockets). Browser-like scripts can also bypass it explicitly:
-
-```bash
-curl -H "DevDoor-Skip-Browser-Warning: 1" https://brisk-otter.relay.dipakrathod.me/
-```
-
-## Request Inspector, Logs & Diagnostics
-
-```bash
-devdoor inspect                        # launch Textual TUI inspector & local replay
-devdoor inspect --domain myapp.test    # filter exchanges to one domain
-devdoor list                           # list local domains + active tunnels (alias: ls)
-devdoor list --json
-
-devdoor logs                           # view captured access logs
-devdoor logs --follow myapp            # tail logs for one domain (-f)
-devdoor logs --flush                   # clear stored logs from inspector.db
-
-devdoor doctor                         # verify CA, trust store, port forwarding, hosts, certs
-devdoor reset --dry-run                # preview OS cleanup without modifying files
-devdoor reset                          # safely undo OS changes & domains (keeps login & inspector.db)
-devdoor reset --all                    # also remove auth.json, config.yaml, and inspector.db
-devdoor upgrade                        # upgrade devdoor via uv/pipx/pip (alias: update)
-devdoor version                        # print version and Python runtime (or -v / --version)
-devdoor uninstall                      # full OS undo + remove DevDoor files under ~/.devdoor
-```
-
-### Safely Undoing System Changes (`reset` / Manual Fallback)
-
-Always run `devdoor reset` (or `devdoor uninstall`) **before** removing the package with `uv tool uninstall devdoor` or `pip uninstall devdoor`. `devdoor reset` probes each subsystem first, validates `/etc/pf.conf` before reloading on macOS, only deletes `# devdoor` entries in `/etc/hosts` and DevDoor-owned port-forwarding rules, and preserves `~/.devdoor/ca/` if an OS step fails so you can retry cleanly.
-
-If you already removed the CLI binary before resetting:
-
-- **macOS:** Remove `# devdoor` lines from `/etc/hosts`, remove `com.devdoor` anchor lines from `/etc/pf.conf`, delete `/etc/pf.anchors/com.devdoor`, run `sudo pfctl -a com.devdoor -F all && sudo pfctl -vnf /etc/pf.conf && sudo pfctl -f /etc/pf.conf`, and run `sudo security delete-certificate -t -c "DevDoor Root CA" /Library/Keychains/System.keychain`.
-- **Linux:** Remove `# devdoor` lines from `/etc/hosts`, delete `/usr/local/share/ca-certificates/devdoor.crt` (or `/etc/pki/ca-trust/source/anchors/devdoor.crt`) and refresh trust (`sudo update-ca-certificates --fresh` or `sudo update-ca-trust extract`), and delete only the `DEVDOOR` `iptables -t nat` chain or `ip devdoor` `nft` table.
-- **Windows:** Run `certutil -user -delstore Root "DevDoor Root CA"`, remove `# devdoor` lines from `%SystemRoot%\System32\drivers\etc\hosts`, and delete DevDoor `netsh interface portproxy` rules (`connectport=10080` / `10443`) if elevated `.test` mode was used.
-
-## Documentation
-
-Browse the full client documentation index in [docs/README.md](docs/README.md):
-
-- [Configuration & CLI Reference](docs/configuration-and-cli.md) — Environment variables, `~/.devdoor` state layout, `devdoor config` keys, `devdoor.yaml` schema, CLI flags, and TUI keybindings
-- [How-To Guides](docs/guides.md) — Multi-service setups, CORS recipes, password-protected webhooks, targeting custom relays, and request replay workflows
-- [Architecture](docs/architecture.md) — Client module boundaries, daemon/tunnel traffic flows, wire framing, and privacy design
-- [Troubleshooting & Recovery](docs/troubleshooting.md) — `devdoor doctor` diagnostics, browser/OS trust notes, firewall/port conflicts, and safe reset / manual cleanup
-- [Architecture Decision Records (ADRs)](docs/decisions/) — Client design decisions (`ADR-001`–`ADR-006`)
-
-## Contributing
-
-Contributions are welcome! Please read the [Contributing Guide](CONTRIBUTING.md), follow the [Code of Conduct](CODE_OF_CONDUCT.md), and adhere to [CONSTRAINTS.md](CONSTRAINTS.md).
-
-```bash
-git clone https://github.com/dipakrathod-tech/DevDoor.git
-cd DevDoor
-uv sync
-
-./scripts/check.sh fast        # pyright strict, ruff, import-linter, floor guard
-./scripts/check.sh task        # fast checks + pytest coverage (>= 80% changed lines) + bandit
-./scripts/check.sh full        # task checks + pip-audit (+ gitleaks if installed)
-```
-
-## Security
-
-Please report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than opening a public issue.
-
-## License
-
-Released under the [MIT License](LICENSE). Copyright (c) 2026 Dipak Rathod.
+In accordance with CS50x's Final Project academic honesty guidelines:
+- **AI Tools Cited:** **Gemini (via Antigravity)** was used as an AI development assistant during drafting, refactoring, test generation, and documentation authoring, and is cited in the source file comments across `src/devdoor/`, `tests/`, and `scripts/`. All architectural decisions, product scope, requirements, and engineering direction remain the author's own work.
+- **Third-Party Libraries & Companion Server:** Built on open-source Python packages declared in `pyproject.toml` (`aiohttp`, `aiosqlite`, `cryptography`, `psutil`, `pydantic`, `pyyaml`, `rich`, `textual`, `typer`). Outbound `devdoor share` tunnels connect to the open-source companion relay server [`devdoor-relay`](https://github.com/dipakrathod-tech/devdoor-relay).
