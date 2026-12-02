@@ -62,6 +62,7 @@ def test_relay_url_and_token_precedence_and_credentials_permissions(
     monkeypatch.delenv("DEVDOOR_TOKEN", raising=False)
     paths = resolve_paths()
 
+    assert DEFAULT_RELAY_URL == "https://relay.dipakrathod.me"
     assert resolve_relay_url(paths=paths) == DEFAULT_RELAY_URL
     assert relay_ws_url("https://relay.example.com/") == "wss://relay.example.com/ws/tunnel"
     assert relay_ws_url("http://127.0.0.1:8080") == "ws://127.0.0.1:8080/ws/tunnel"

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Community `SUPPORT.md` guide for diagnostics, bug reports, and private security escalation.
 
 ### Changed
+- Updated `DEFAULT_RELAY_URL` to the official hosted relay endpoint (`https://relay.dipakrathod.me`) and updated README/docs examples to `*.relay.dipakrathod.me` alongside self-hosting override notes.
 - Updated `README.md` installation commands for PyPI (`uv tool install devdoor` / `pipx install devdoor`), linked client `docs/` resources, and updated `SECURITY.md` supported versions to `0.2.x`.
 
 ## [0.2.0] - 2026-12-01

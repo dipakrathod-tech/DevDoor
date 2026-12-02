@@ -13,7 +13,7 @@ Accepted
 
 ## Decision
 1. **Client Relay Resolution Precedence & Per-Relay Credential Scoping:**
-   - Resolve the target relay URL in strict precedence order: `--relay` CLI flag > `DEVDOOR_RELAY_URL` environment variable > `relay_url` in `~/.devdoor/config.yaml` > `relay_url` in `~/.devdoor/auth.json` > default (`https://relay.devdoor.dev`), canonicalizing out trailing slashes and default `:443`/`:80` ports.
+   - Resolve the target relay URL in strict precedence order: `--relay` CLI flag > `DEVDOOR_RELAY_URL` environment variable > `relay_url` in `~/.devdoor/config.yaml` > `relay_url` in `~/.devdoor/auth.json` > default (`https://relay.dipakrathod.me`), canonicalizing out trailing slashes and default `:443`/`:80` ports.
    - Require `https://` (`wss://`) on all non-loopback relay hosts unless `--allow-insecure-relay` or `DEVDOOR_ALLOW_INSECURE_RELAY=1` is passed, and derive `X-Forwarded-Proto` (`http`/`https`) plus custom-domain display URLs dynamically from the resolved relay scheme.
    - Scope `auth.json` credentials strictly per canonical `relay_url` (`DEVDOOR_TOKEN` > matching `auth.json` token).
 2. **Global Config Inheritance & Port/Origin Validation:**

@@ -9,7 +9,7 @@ This reference documents every environment variable, configuration schema, runti
 | Variable | Purpose | Precedence / Notes |
 | --- | --- | --- |
 | `DEVDOOR_HOME` | Override runtime directory (default: `~/.devdoor`) | Applied across daemon, CLI, config, certs, auth, and `inspector.db`. Symlinks and unsafe system roots are rejected by `reset` / `uninstall`. |
-| `DEVDOOR_RELAY_URL` | Override relay server base URL | Precedence: `--relay` > `DEVDOOR_RELAY_URL` > `config.yaml` (`relay_url`) > `auth.json` (`relay_url`) > `https://relay.devdoor.dev`. |
+| `DEVDOOR_RELAY_URL` | Override relay server base URL | Precedence: `--relay` > `DEVDOOR_RELAY_URL` > `config.yaml` (`relay_url`) > `auth.json` (`relay_url`) > `https://relay.dipakrathod.me` (official default). |
 | `DEVDOOR_TOKEN` | Static or CI relay bearer token | Precedence: `DEVDOOR_TOKEN` > `auth.json` token matching the active relay URL. |
 | `DEVDOOR_SHARE_PASSWORD` | HTTP Basic Auth password for `devdoor share` | Used if `--password` / `--password-stdin` is omitted. Must not be empty or whitespace-only when set. |
 | `DEVDOOR_ALLOW_INSECURE_RELAY` | Allow plaintext `http://` / `ws://` on non-loopback relays | Truthy values (`1`, `true`, `yes`, `on`); equivalent to `--allow-insecure-relay`. Loopback relays (`localhost`, `*.localhost`, `127.0.0.1`, `::1`) always permit `http://`. |
@@ -47,7 +47,7 @@ devdoor config unset <key>
 
 | Canonical Key | CLI Aliases | Default | Bounds / Accepted Values | Unsettable |
 | --- | --- | --- | --- | --- |
-| `relay-url` | `relay` | `https://relay.devdoor.dev` | Valid `https://` or loopback `http://` URL (or non-loopback `http://` with `--allow-insecure-relay`) | Yes (`unset` or `none`/`null`/`default`/`""`) |
+| `relay-url` | `relay` | `https://relay.dipakrathod.me` (official default; overridable) | Valid `https://` or loopback `http://` URL (or non-loopback `http://` with `--allow-insecure-relay`) | Yes (`unset` or `none`/`null`/`default`/`""`) |
 | `default-tld` | `tld` | Platform default (`.test` on macOS/Linux; `.localhost` on un-elevated Windows) | Single DNS label (`test`, `.localhost`, `dev`, etc.; normalized with leading `.`) | Yes (`unset` or clear token) |
 | `log-mode` | — | `full` | `full`, `minimal`, `off` | No |
 | `cors` | — | `false` | Boolean (`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`) | No |

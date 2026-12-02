@@ -87,7 +87,7 @@ DEVDOOR_SHARE_PASSWORD='s3cr3t-demo' devdoor share --port 3000 --ttl 2h
 Any random-subdomain tunnel (without password auth or a custom domain) displays a one-time interstitial on browser visits, while programmatic clients (`curl`, `fetch`/XHR, CORS preflights, WebSockets) skip it automatically. Tools or custom HTTP clients triggering the browser interstitial can also bypass it explicitly with:
 
 ```bash
-curl -H "DevDoor-Skip-Browser-Warning: 1" https://brisk-otter.devdoor.dev/webhooks/stripe
+curl -H "DevDoor-Skip-Browser-Warning: 1" https://brisk-otter.relay.dipakrathod.me/webhooks/stripe
 ```
 
 ### Verified Custom Domains

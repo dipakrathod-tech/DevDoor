@@ -70,6 +70,9 @@ def test_auth_client_default_port_strip_and_cross_relay_isolation(
     paths = resolve_paths()
 
     assert normalize_relay_url("https://relay.devdoor.dev:443/") == "https://relay.devdoor.dev"
+    assert (
+        normalize_relay_url("https://relay.dipakrathod.me:443/") == "https://relay.dipakrathod.me"
+    )
     assert normalize_relay_url("http://127.0.0.1:80/api/") == "http://127.0.0.1/api"
 
     save_credentials(

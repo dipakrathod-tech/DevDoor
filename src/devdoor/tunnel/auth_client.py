@@ -31,7 +31,7 @@ from devdoor.tunnel.httperr import (
     format_network_error,
 )
 
-DEFAULT_RELAY_URL = "https://relay.devdoor.dev"
+DEFAULT_RELAY_URL = "https://relay.dipakrathod.me"
 
 
 class AuthCredentials(BaseModel):
