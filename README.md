@@ -16,7 +16,7 @@
 myapp.test        → localhost:3000
 myapp.test/api    → localhost:8080
 dashboard.test    → localhost:5173
-share --port 3000 → https://brisk-otter.devdoor.dev  (streaming SSE + WebSockets + replay)
+share --port 3000 → https://brisk-otter.relay.dipakrathod.me  (streaming SSE + WebSockets + replay)
 ```
 
 ## Why DevDoor?
@@ -57,7 +57,7 @@ Expose a local server (or multi-route project) to the internet:
 
 ```bash
 devdoor share --port 3000
-# https://brisk-otter.devdoor.dev → localhost:3000
+# https://brisk-otter.relay.dipakrathod.me → localhost:3000
 ```
 
 ## Local HTTPS Domains
@@ -111,6 +111,8 @@ devdoor down                           # stop project services only
 
 ## Internet Sharing & Self-Hosting
 
+By default, DevDoor connects to the official hosted relay at `https://relay.dipakrathod.me`—override it anytime with `--relay`, `DEVDOOR_RELAY_URL`, or `devdoor config set relay` to point at your own self-hosted `devdoor-relay` server.
+
 Authenticate via browser OAuth (`GitHub` / `OIDC`) or an API token, then share a local port or a `devdoor.yaml` multi-route service:
 
 ```bash
@@ -161,7 +163,7 @@ devdoor subdomain release demo
 Random-subdomain tunnels display a one-time interstitial notice on browser page loads to protect shared relay domains. It is skipped automatically for vanity subdomains, custom domains, password-protected tunnels, and programmatic HTTP clients (`curl`, webhooks, `fetch`/XHR, CORS preflights, WebSockets). Browser-like scripts can also bypass it explicitly:
 
 ```bash
-curl -H "DevDoor-Skip-Browser-Warning: 1" https://brisk-otter.devdoor.dev/
+curl -H "DevDoor-Skip-Browser-Warning: 1" https://brisk-otter.relay.dipakrathod.me/
 ```
 
 ## Request Inspector, Logs & Diagnostics
