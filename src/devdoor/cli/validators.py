@@ -6,6 +6,8 @@ import typer
 
 from devdoor.core.config import LogMode, parse_duration_seconds, parse_log_mode
 
+CLI_CONTEXT_SETTINGS: dict[str, object] = {"help_option_names": ["-h", "--help"]}
+
 
 def parse_cli_log_mode(raw: str) -> LogMode:
     """Parse ``--log-mode`` or config ``log-mode`` into ``LogMode`` for CLI commands."""

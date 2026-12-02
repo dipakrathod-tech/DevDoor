@@ -445,3 +445,25 @@ def test_domain_list_allow_insecure_cli_flag(
     allowed = runner.invoke(app, ["domain", "list", "--allow-insecure-relay"])
     assert allowed.exit_code == 0, allowed.output
     assert seen_relay_urls == ["http://relay.example.com"]
+
+
+def test_root_cli_short_help_and_version_flags() -> None:
+    from devdoor import __version__
+
+    runner = CliRunner()
+    no_args = runner.invoke(app, [])
+    assert "Usage:" in no_args.output and "Commands" in no_args.output
+
+    for help_args in (["-h"], ["--help"], ["start", "-h"], ["config", "-h"], ["domain", "-h"]):
+        res = runner.invoke(app, help_args)
+        assert res.exit_code == 0, (help_args, res.output)
+        assert "Usage:" in res.output
+
+    ver_sub = runner.invoke(app, ["version"])
+    assert ver_sub.exit_code == 0
+
+    for ver_flag in ("-v", "-V", "--version"):
+        res = runner.invoke(app, [ver_flag])
+        assert res.exit_code == 0, (ver_flag, res.output)
+        assert f"devdoor {__version__}" in res.output
+        assert res.output == ver_sub.output

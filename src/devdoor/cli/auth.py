@@ -10,7 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from devdoor.cli.validators import parse_cli_log_mode, parse_cli_port
+from devdoor.cli.validators import CLI_CONTEXT_SETTINGS, parse_cli_log_mode, parse_cli_port
 from devdoor.core.config import (
     ConfigError,
     GlobalConfig,
@@ -28,7 +28,10 @@ from devdoor.tunnel.auth_client import (
 )
 from devdoor.tunnel.httperr import RelayRequestError
 
-config_app = typer.Typer(help="Inspect and update DevDoor configuration.")
+config_app = typer.Typer(
+    help="Inspect and update DevDoor configuration.",
+    context_settings=CLI_CONTEXT_SETTINGS,
+)
 
 _CONFIG_KEY_ALIASES: dict[str, str] = {
     "relay": "relay-url",
