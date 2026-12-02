@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Standard `-h` / `--help` short option across all DevDoor commands and subcommands, plus root `-v` / `-V` / `--version` options matching `devdoor version`.
 - Client Tier 2 documentation under `docs/` (`README.md`, `configuration-and-cli.md`, `guides.md`, `architecture.md`, `troubleshooting.md`) and strictly client-scoped Architecture Decision Records (`ADR-001`–`ADR-006`), separating server-side relay docs/ADRs into `devdoor-relay` and keeping `docs/ideas/` ignored.
 - Community `SUPPORT.md` guide for diagnostics, bug reports, and private security escalation.
 
