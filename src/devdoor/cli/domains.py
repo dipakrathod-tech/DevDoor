@@ -9,6 +9,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from devdoor.cli.validators import CLI_CONTEXT_SETTINGS
 from devdoor.core.config import ConfigError, resolve_paths
 from devdoor.tunnel.auth_client import (
     describe_missing_auth,
@@ -18,8 +19,14 @@ from devdoor.tunnel.auth_client import (
 from devdoor.tunnel.httperr import RelayRequestError
 from devdoor.tunnel.relay_api import DomainRecord, RelayApiClient
 
-domain_app = typer.Typer(help="Manage verified custom domains on the relay.")
-subdomain_app = typer.Typer(help="Manage reserved vanity subdomains on the relay.")
+domain_app = typer.Typer(
+    help="Manage verified custom domains on the relay.",
+    context_settings=CLI_CONTEXT_SETTINGS,
+)
+subdomain_app = typer.Typer(
+    help="Manage reserved vanity subdomains on the relay.",
+    context_settings=CLI_CONTEXT_SETTINGS,
+)
 
 
 def _require_client_args(relay: str | None, *, allow_insecure: bool = False) -> tuple[str, str]:

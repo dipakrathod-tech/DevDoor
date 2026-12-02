@@ -6,6 +6,7 @@ import platform
 import shutil
 import subprocess
 from collections.abc import Callable
+from typing import Annotated
 
 import typer
 
@@ -25,12 +26,43 @@ from devdoor.cli.local import (
     up_command,
 )
 from devdoor.cli.share import share_command
+from devdoor.cli.validators import CLI_CONTEXT_SETTINGS
 
 app = typer.Typer(
     name="devdoor",
     help="Open-source local HTTPS domain proxy, streaming tunnel, and TUI inspector.",
     no_args_is_help=True,
+    context_settings=CLI_CONTEXT_SETTINGS,
 )
+
+
+def _format_version() -> str:
+    return f"devdoor {__version__} (Python {platform.python_version()})"
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(_format_version())
+        raise typer.Exit()
+
+
+@app.callback()
+def root_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-v",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Print installed DevDoor version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """DevDoor CLI entrypoint."""
+    del version
+
 
 app.command("start")(start_command)
 app.command("stop")(stop_command)
@@ -55,7 +87,7 @@ app.add_typer(subdomain_app, name="subdomain")
 @app.command("version")
 def version_command() -> None:
     """Print installed DevDoor version and Python runtime."""
-    typer.echo(f"devdoor {__version__} (Python {platform.python_version()})")
+    typer.echo(_format_version())
 
 
 def detect_upgrade_command(

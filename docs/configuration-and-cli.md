@@ -160,11 +160,12 @@ services:
 
 ### Inspector, Logs & Maintenance
 
+- Global CLI options: `-h` / `--help` on any command or subcommand group; `-v`, `-V`, or `--version` at root (`devdoor -v`).
 - `devdoor inspect [--domain/-d <host>] [--limit/-n <int>]`
   - Launch the Textual split-pane traffic inspector and local request replay UI (default `--limit 200`).
 - `devdoor logs [domain] [--follow/-f] [--flush] [--yes/-y] [--limit/-n <int>]`
   - Print recent captured exchanges (default `--limit 50`), tail live traffic (`-f`) via daemon WebSocket or WAL polling, or truncate `inspector.db` (`--flush`).
-- `devdoor version`
+- `devdoor version` (or `devdoor -v` / `-V` / `--version`)
   - Print installed DevDoor and Python versions.
 - `devdoor upgrade [--check]` (alias: `devdoor update`)
   - Upgrade via `uv tool upgrade devdoor`, `pipx upgrade devdoor`, or `pip install -U devdoor` (`--check` prints the command only).

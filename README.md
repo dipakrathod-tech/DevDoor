@@ -183,7 +183,7 @@ devdoor reset --dry-run                # preview OS cleanup without modifying fi
 devdoor reset                          # safely undo OS changes & domains (keeps login & inspector.db)
 devdoor reset --all                    # also remove auth.json, config.yaml, and inspector.db
 devdoor upgrade                        # upgrade devdoor via uv/pipx/pip (alias: update)
-devdoor version                        # print version and Python runtime
+devdoor version                        # print version and Python runtime (or -v / --version)
 devdoor uninstall                      # full OS undo + remove DevDoor files under ~/.devdoor
 ```
 
